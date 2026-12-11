@@ -29,7 +29,7 @@ services:
     image: apache/kafka:3.8.0
     container_name: kafka-2
     ports:
-      - "29093:29093"
+      - "127.0.0.1:29093:29093"
     environment:
       KAFKA_NODE_ID: 2
       KAFKA_PROCESS_ROLES: broker,controller
@@ -49,7 +49,7 @@ services:
     image: apache/kafka:3.8.0
     container_name: kafka-3
     ports:
-      - "29094:29094"
+      - "127.0.0.1:29094:29094"
     environment:
       KAFKA_NODE_ID: 3
       KAFKA_PROCESS_ROLES: broker,controller

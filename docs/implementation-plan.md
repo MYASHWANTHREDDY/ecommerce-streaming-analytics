@@ -1,0 +1,82 @@
+# Implementation plan — transactional CDC upgrade
+
+Gap analysis against `02_ecommerce_streaming_cdc.md` (not committed to the repo; the
+upgrade spec supplied for this work). Status values: `existing-verified`, `planned`,
+`implemented-unverified`, `verified`, `blocked`.
+
+Zero-cost constraint in force throughout: no paid tiers, no cloud brokers/managed
+services, nothing billable. Everything below runs on local Docker Desktop.
+
+## Phase 0 — baseline and compatibility
+
+| Requirement | Current implementation | Proposed change | Verification command | Status |
+|---|---|---|---|---|
+| Inspect existing Compose services/versions | Kafka 3.8.0 (3-broker KRaft), Schema Registry 7.7.1, Spark 4.1.2, Postgres 16, Airflow 2.11.1, dbt-duckdb 1.10.1/DuckDB (postgres ext baked in), GX 1.18.2. No Delta, no Debezium, no CDC source today. | n/a (inventory only) | — | existing-verified |
+| Baseline unit tests still pass before changes | 15 tests in `tests/test_validation.py` | none | `pytest tests/ -v` (venv: `python3.11 -m venv`, `pip install -r requirements.txt`) | verified — 15 passed, 2 deselected (chaos, needs Docker), 2026-12-11 |
+| Container runtime available (needed for everything else) | None was installed on this machine | Installed Docker Desktop via `brew install --cask docker` (free, personal use, no paid tier) | `docker compose config -q` | verified — Docker 29.10.1, Compose v5.8.1, Desktop VM: 8.3GB RAM / 10 CPU allocated (host: 16GB RAM / 10 CPU / 794GB free disk) |
+| `docker-compose.yml` still valid | n/a | none | `docker compose config -q` | verified |
+| Spark/Delta connector compatibility | Spark image pinned to `apache/spark:4.1.2-python3`; no Delta Lake dependency exists yet | **Delta Lake 4.1.0's own release notes state it is built against Spark 4.1.0 and tested against 4.0.1 — 4.1.2 is not mentioned.** Pinning down to the exact tested combination rather than assuming patch-level compatibility: Spark base image → `apache/spark:4.1.0-python3`; Delta Maven coordinate → `io.delta:delta-spark_4.1_2.13:4.1.0` (4.1-suffixed artifact, confirmed on Maven Central); matching `spark-sql-kafka-0-10_2.13:4.1.0` / `spark-avro_2.13:4.1.0`. Delta 4.1.0 requires Java 17+; confirmed the `4.1.0-python3` image ships Java 21 (Temurin). | `docker manifest inspect apache/spark:4.1.0-python3`; `docker run --rm apache/spark:4.1.0-python3 java -version` | verified — image exists, Java 21.0.9 |
+| Debezium serialization format and reader support | No Debezium/Kafka Connect service exists | Add `debezium/connect` (official image, bundles Kafka Connect + the Debezium Postgres connector, no separate plugin install). Newest `Final` tag on Docker Hub is `3.0.0.Final` (208 tags checked; nothing newer than 3.0.0.Final is tagged `Final`). JSON converter (`JsonConverter`, `schemas.enable=false`) chosen over Avro for the CDC topics — avoids forcing Debezium's own evolving before/after/op schemas through the existing Confluent Schema Registry, which is a materially harder registry-evolution problem than this spec's correctness bar requires. Documented as a deliberate tradeoff in `docs/decisions.md`, not a silent shortcut. | `docker manifest inspect debezium/connect:3.0.0.Final` | verified — image exists |
+| dbt Delta-aware reads (no plain-Parquet-glob-on-Delta fallback) | `dbt/models/marts/_sources.yml` reads bronze today via `read_parquet(..., hive_partitioning=true)` glob — fine for the *existing* Parquet bronze, but would be the explicitly-forbidden pattern if pointed at a Delta directory | New CDC-sourced dbt sources will use DuckDB's `delta` extension (`delta_scan('<path>')`), not `read_parquet`. Smoke-tested: `INSTALL delta; LOAD delta;` loads cleanly on DuckDB 2.0.1. Full read-compatibility against a real Spark-written Delta table (not just "extension loads") is re-verified in Phase 1 once a real table exists, and the Dockerfile-baked-extension step mirrors the existing `INSTALL postgres` pattern in `airflow/Dockerfile`. | `python -c "import duckdb; c=duckdb.connect(); c.execute('INSTALL delta'); c.execute('LOAD delta')"` | implemented-unverified (extension loads; real Delta table read-back pending Phase 1) |
+| Debezium × Postgres 16 compatibility | n/a | Postgres 16 is within Debezium's supported range at 3.0.0.Final (broadly supported since well before 16; the stricter "needs 3.1.2+" rule found in research applies only to Postgres 18, not 16) | Verified empirically in Phase 2 by actually bringing up the connector against local Postgres 16 | planned |
+| Resource-aware execution contract | Default compose brings up all 3 Kafka brokers + full Airflow + monitoring unconditionally | Keep the existing 3-broker/Airflow/Grafana stack working (preserve history), but make the 2nd/3rd Kafka broker an explicit opt-in profile so a correctness-only CDC run doesn't need to pay for 3-broker KRaft quorum overhead. Default CDC dev loop: 1 Kafka broker + Postgres + Schema Registry + Debezium Connect + Spark; Airflow/Grafana/Prometheus started only when exercising orchestration/monitoring specifically. | `docker compose --profile multi-broker up -d` vs plain `docker compose up -d` | planned |
+
+## Phase 1 + 2 — transactional Bronze + PostgreSQL CDC (built as one vertical slice)
+
+These two spec phases are built together: Bronze's envelope (source LSN, before/after,
+op) only has meaning once a real CDC event exists to populate it, so there is no
+independently-testable "Bronze" without a real Debezium source feeding it first.
+
+| Requirement | Current implementation | Proposed change | Verification command | Status |
+|---|---|---|---|---|
+| Synthetic operational `orders` table + deterministic workload generator | None — the existing `producer/` replays a static CSV straight into Kafka as Avro events; there is no operational database table to mutate | New `workload/` module: `orders` table in Postgres (own schema, e.g. `ops`), seeded + deterministic insert/update/cancel/refund/delete generator with a fixed seed and a written manifest of expected final states. Starts with `orders` only, per spec §3 ("start with orders if resources are limited"); `order_items`/`payments` added only after end-to-end correctness passes on `orders` alone. | `pytest tests/test_workload.py` (new, deterministic-seed assertions against the manifest) | planned |
+| Postgres logical replication, dedicated Debezium user, publication, slot | Not configured — default Postgres 16 image ships `wal_level=replica` | New `sql/init/03_cdc_setup.sql`: `wal_level=logical` (via Compose `command:` override, since `wal_level` needs a server restart, not just a SQL statement), a least-privilege `debezium` replication role, `CREATE PUBLICATION`, and documented slot name/cleanup | `docker compose exec postgres psql -U pipeline -c "SHOW wal_level;"` ; `SELECT * FROM pg_replication_slots;` | planned |
+| Debezium PostgreSQL connector, version-compatible config, explicit snapshot behavior | None | New `connectors/orders-connector.json` registered against Kafka Connect's REST API (`debezium/connect:3.0.0.Final`), `snapshot.mode` explicit (not left at implicit default), `topic.prefix` set so topics land as `cdc.ops.orders` | `curl localhost:8083/connectors/orders-connector/status` | planned |
+| Bronze envelope (topic/partition/offset/event_id/LSN/event+ingestion ts/payload/op), schema enforcement + quarantine | None | New `streaming/stream_cdc_bronze.py`: Spark Structured Streaming reads `cdc.ops.orders`, parses the Debezium JSON envelope, writes append-only Delta table `bronze_cdc_events` (new path, new checkpoint — existing `bronze/` Parquet and its checkpoint are untouched), quarantines malformed records with reason + source coordinates to a sibling `bronze_cdc_quarantine` Delta table | New `tests/test_cdc_bronze.py` (malformed-then-valid-record test per spec §4), plus manual: `docker compose exec spark-cdc python -c "..."` reading the Delta table row count | planned |
+| Crash/restart, replay, duplicate prevention | None | Dedup by Kafka transport identity (topic+partition+offset) at minimum, logical identity (LSN) where available, inside the same `foreachBatch` that writes Bronze | Chaos test modeled on existing `tests/test_chaos.py` pattern: kill `spark-cdc` mid-stream, replay same offsets, assert no duplicate business effect | planned |
+| Retention/checkpoint-reset documentation | None | `docs/runbook.md` section: never reset live offsets silently; documented manual procedure only | — | planned |
+
+## Phase 3 — Silver and dbt
+
+| Requirement | Current implementation | Proposed change | Verification command | Status |
+|---|---|---|---|---|
+| Idempotent microbatch MERGE to `silver_orders_current` | None — no current-state table exists; today's "gold marts" rebuild straight from bronze Parquet every hour, no merge step at all | New `foreachBatch` on a second streaming query reading committed `bronze_cdc_events` Delta commits, collapsing same-key changes by LSN within the batch, `MERGE INTO silver_orders_current`, soft-delete/tombstone column so a stale replay can't resurrect a deleted order | Test matrix item: "insert then update → one current row, latest version"; "stale event after deletion → no resurrection" | planned |
+| `silver_order_events` (logical event identity grain) | None | Decision pending in `docs/decisions.md`: either a typed/cleaned projection of `bronze_cdc_events` (reuse, no duplicate storage) or a separate Delta table — leaning toward "typed view over Bronze" to avoid redundant storage, confirmed once Bronze schema is final | — | planned |
+| dbt reads Delta (not Parquet glob) for new CDC-sourced marts | n/a (existing marts untouched, still read Parquet bronze) | New dbt sources using `delta_scan()`; `airflow/Dockerfile` gets the same `INSTALL delta` bake-in pattern already used for `INSTALL postgres` | `dbt --profiles-dir dbt --project-dir dbt compile` against the new source | planned |
+| Incremental marts with affected-key recomputation, full-refresh equivalence test | Existing 5 marts are **full-rebuild only** (`+materialized: table`, DELETE+INSERT post-hook) — there is no incremental dbt model anywhere in this repo today | New incremental model(s) for CDC-sourced marts (e.g. `mart_order_status`) using `dbt-duckdb`'s supported incremental strategy, keyed by affected order_id/date-bucket, with a scripted full-refresh-vs-incremental equivalence check | New `dbt/tests/` equivalence test + manual: `dbt build --full-refresh` vs `dbt build` diffed | planned |
+| `pipeline_progress` (sink + source version, committed progress, run ID) | None | New Postgres table + Delta-version-keyed writes from the Silver export step, committed in the same transaction as the export where feasible | Reconciliation test in Phase 5 | planned |
+
+## Phase 4 — scalability, recovery, monitoring
+
+| Requirement | Current | Proposed | Verification | Status |
+|---|---|---|---|---|
+| Multiple Kafka partitions for CDC topic, keys distributed, skew tracked | Debezium default (1 partition unless configured) | Set partition count on `cdc.ops.orders` explicitly, partitioned by `order_id` (already the natural stable key) | `kafka-topics.sh --describe` | planned |
+| CDC-specific metrics: connector events, Delta commit lag, export lag, dead-letter/quarantine count, checkpoint failures | Existing Prometheus/Grafana only cover the old Kafka/Spark-JVM path | New Prometheus scrape target for Kafka Connect's own JMX/REST metrics; extend `monitoring/lag_reporter` or add a sibling exporter for the CDC checkpoint; new Grafana panel | `curl localhost:9090/api/v1/targets` showing the new job `up` | planned |
+| Bounded retries, no watermark advancement on failure (Airflow) | Existing DAGs already use bounded retries (`retries=1`) | New bounded-export DAG task for the Silver→Postgres progress export, same pattern | `airflow tasks test ...` | planned |
+
+## Phase 5 — test matrix and benchmark
+
+All 13 scenarios in the spec's §7 table, plus the benchmark protocol in §8, are tracked
+as a single checklist in `docs/resume-evidence.md` once Phase 1–4 code exists — writing
+them out in detail now, before there's a connector or a Bronze table to test against,
+would be speculative. This section will be filled in with real pass/fail/skip evidence
+per scenario as each becomes testable, not planned-and-forgotten.
+
+## Decisions requiring a vertical-slice checkpoint before continuing
+
+1. Spark downgraded 4.1.2 → 4.1.0 for verified Delta compatibility (existing `orders`
+   Avro pipeline is unaffected either way — only the new CDC Bronze job and a later
+   Dockerfile/compose edit touch the Spark version pin).
+2. Debezium topics use JSON (not Avro/Schema-Registry) — simpler, lower-risk schema
+   evolution story for Debezium's own envelope; documented as a tradeoff, not hidden.
+3. `order_items`/`payments` operational tables are deferred until `orders`-only
+   correctness (snapshot, insert/update/delete, replay, restart) is actually demonstrated
+   end-to-end — matches spec §3's explicit permission to start narrow.
+
+## Not yet verified / explicitly blocked
+
+Nothing is blocked yet. The only hard blocker found so far (no container runtime) is
+resolved. Compatibility questions above are resolved by pinning exact tested versions
+rather than assuming. The next step is Phase 1+2's vertical slice: Postgres logical
+replication → Debezium → Kafka → Spark → Delta Bronze, with real restart/duplicate
+tests, before any Silver/dbt work begins.

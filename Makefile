@@ -1,4 +1,4 @@
-.PHONY: up down produce demo test chaos-test clean logs
+.PHONY: up up-multi-broker down produce demo test chaos-test clean logs
 
 up:
 	docker compose up -d
@@ -6,8 +6,18 @@ up:
 	sleep 10
 	@echo "Ready. Run 'docker compose ps' to verify, or 'make logs' to tail output"
 
+# Single broker by default (see `up`) keeps the laptop resource footprint down.
+# This restores the original 3-broker KRaft cluster (RF 3 / min ISR 2, survives
+# one broker dying) via docker-compose.multi-broker.yml -- same services, same
+# commands, just pass -f twice. See README's "Why these tools" section.
+up-multi-broker:
+	docker compose -f docker-compose.yml -f docker-compose.multi-broker.yml up -d
+	@echo "Services starting (multi-broker profile)... waiting 10s for Kafka/Postgres to be ready"
+	sleep 10
+	@echo "Ready. Run 'docker compose ps' to verify, or 'make logs' to tail output"
+
 down:
-	docker compose down
+	docker compose -f docker-compose.yml -f docker-compose.multi-broker.yml down
 
 logs:
 	docker compose logs -f
@@ -25,7 +35,7 @@ chaos-test:
 	pytest tests/test_chaos.py -v -m chaos
 
 clean:
-	docker compose down -v
+	docker compose -f docker-compose.yml -f docker-compose.multi-broker.yml down -v
 	# pgdata is a named Docker volume (removed above by `down -v`, not a host folder);
 	# these are the actual gitignored host-side directories that accumulate over time.
 	rm -rf bronze/ bronze_fulfillment/ checkpoints/ ivy2-cache/ airflow/logs/ great_expectations/gx/
@@ -39,7 +49,8 @@ help:
 	@echo "Usage: make [target]"
 	@echo ""
 	@echo "Targets:"
-	@echo "  up         - Start all services (Kafka, Postgres, Spark, Airflow)"
+	@echo "  up             - Start all services (single-broker Kafka, Postgres, Spark, Airflow)"
+	@echo "  up-multi-broker - Same stack with the original 3-broker Kafka cluster"
 	@echo "  down       - Stop all services"
 	@echo "  logs       - Tail service logs"
 	@echo "  produce    - Run the event producer (stream orders)"

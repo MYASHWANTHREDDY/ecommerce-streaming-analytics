@@ -34,7 +34,7 @@ Visit `http://localhost:8501` to watch order metrics update in real time.
 [Producer] --schema--> [Schema Registry]
     |             \
     v              \--(delayed order_shipped, separate topic)
-[Kafka: orders (Avro), 3 brokers] --> [Spark Structured Streaming] --> [Bronze Parquet] + [Postgres: live_order_metrics]
+[Kafka: orders (Avro), 1 broker by default / 3 under the multi-broker profile] --> [Spark Structured Streaming] --> [Bronze Parquet] + [Postgres: live_order_metrics]
                                       |         \
                                       v          \--(stream-stream join)--> [Bronze Fulfillment Parquet]
                           [Kafka: orders_dlq] (bad records + reason)
@@ -60,7 +60,7 @@ Visit `http://localhost:8501` to watch order metrics update in real time.
 
 ## Why these tools
 
-- **Kafka, 3 brokers in KRaft mode** as the ingestion buffer — decouples the producer's pace from whatever's consuming it, gives durable replay, and makes a dead-letter pattern natural (bad records get their own topic instead of being dropped). Replication factor 3 / min ISR 2 means the cluster tolerates a broker dying without losing data or blocking writes — tested by actually killing a broker mid-stream and watching writes keep going through.
+- **Kafka in KRaft mode** as the ingestion buffer — decouples the producer's pace from whatever's consuming it, gives durable replay, and makes a dead-letter pattern natural (bad records get their own topic instead of being dropped). `make up` runs a single broker by default (RF 1) to keep the laptop resource footprint down now that the stack also runs Debezium/CDC services alongside it; `docker compose -f docker-compose.yml -f docker-compose.multi-broker.yml up -d` restores the original 3-broker cluster (RF 3 / min ISR 2), which tolerates a broker dying without losing data or blocking writes — tested by actually killing a broker mid-stream and watching writes keep going through. The single-broker default cannot and does not claim that resilience property; only the multi-broker profile does.
 - **Avro + Schema Registry, not raw JSON** — the primary `orders` topic carries a registered schema, so a producer sending a malformed record (missing a required field, wrong type) gets rejected client-side before it ever reaches Kafka, instead of quietly polluting the topic. That does mean a schema can't catch everything — negative prices, absurd values, or a ship date before the order date are all schema-valid but still wrong, so Spark still runs its own semantic checks on top.
 - **Spark Structured Streaming** for the speed layer — native Kafka source/sink, and checkpoint-based recovery means killing the Spark container and bringing it back resumes from the last committed offset instead of reprocessing or losing data.
 - **Airflow 2.x with `LocalExecutor`, not Airflow 3** — Airflow 3's `LocalExecutor` needs an api-server, scheduler, dag-processor, and triggerer all running at once, which felt like a lot of extra containers for what's really just two hourly DAGs.
@@ -74,7 +74,7 @@ Visit `http://localhost:8501` to watch order metrics update in real time.
 
 ## Tech Stack
 
-- **Ingestion:** Apache Kafka 3.8.0, 3-broker KRaft cluster (no ZooKeeper) + Confluent Schema Registry, Avro
+- **Ingestion:** Apache Kafka 3.8.0, single-broker KRaft by default (no ZooKeeper), 3-broker KRaft cluster under the `docker-compose.multi-broker.yml` profile, + Confluent Schema Registry, Avro
 - **Streaming:** Apache Spark Structured Streaming
 - **Orchestration:** Apache Airflow (LocalExecutor), 2 hourly DAGs
 - **Transformation:** dbt (dbt-duckdb)
@@ -89,7 +89,7 @@ Visit `http://localhost:8501` to watch order metrics update in real time.
 
 ## Key Features
 
-1. Producer replays a dataset as Avro-encoded events into a 3-broker Kafka cluster at a configurable rate, deliberately corrupting ~2% of records across 5 distinct failure modes to exercise the quality checks downstream.
+1. Producer replays a dataset as Avro-encoded events into Kafka at a configurable rate, deliberately corrupting ~2% of records across 5 distinct failure modes to exercise the quality checks downstream.
 2. Schema Registry rejects structurally invalid records (missing/wrong-typed fields) at serialize time; Spark separately catches the corruption Avro can't — negative values, absurd magnitudes, cross-field inconsistencies, bad date ordering — and routes it to a dead-letter topic tagged with the specific reason.
 3. A separate `order_shipped` event arrives on its own topic a few seconds after each order; Spark's stream-stream join computes fulfillment time from the two timestamps.
 4. 1-minute windowed aggregations by region and sales channel, written to Postgres.
@@ -188,12 +188,12 @@ Measured directly against this repo, not estimated:
 - **5 dbt models, 19 schema tests**, rebuilding 5 gold marts from full bronze history every run.
 - **5 corruption variants**, each landing in the dead-letter topic tagged with its own reason — confirmed by consuming the DLQ directly and tallying reasons against what the producer actually sent.
 - CI green on every push, consistently finishing in under 35 seconds.
-- **3-broker Kafka cluster survives a broker kill** — kept producing through a live `kafka-3` outage with zero failed writes (min ISR 2 of 3), confirmed via `kafka-metadata-quorum.sh`.
+- **3-broker Kafka cluster survives a broker kill** (under the multi-broker profile, not the single-broker default) — kept producing through a live `kafka-3` outage with zero failed writes (min ISR 2 of 3), confirmed via `kafka-metadata-quorum.sh`.
 - **Fulfillment time is a real measurement, not a placeholder**: a test batch with an 8-12 second ship delay produced `fulfillment_seconds` values landing cleanly in `[8, 12]` in the gold mart, checked by querying `marts.fulfillment_time` directly.
 
 ## Limitations
 
-- Kafka's own data (topics) has no fault tolerance below the broker level — 3 brokers survive one node dying, but there's still a single Postgres, single Schema Registry, etc. This is a resilience demo at the Kafka layer specifically, not a fully HA stack.
+- Kafka's own data (topics) has no fault tolerance below the broker level in the default single-broker mode, and even under the multi-broker profile (3 brokers survive one node dying) there's still a single Postgres, single Schema Registry, etc. This is a resilience demo at the Kafka layer specifically, under the multi-broker profile, not a fully HA stack and not the default.
 - Spark's built-in Prometheus servlet only exposes per-executor JVM/task stats, not structured-streaming query metrics (batch latency, rows/sec) — those exist internally but aren't on any Prometheus-format path without a custom metrics sink.
 - The consumer-lag metric is a real signal but an indirect one: `lag-reporter` republishes the offset Spark's own checkpoint already committed, rather than Spark itself participating in a consumer group. It accurately reflects how far behind Spark's bronze sink is, but it's reading that state secondhand, not observing consumption directly.
 - The dead-letter sink is at-least-once, not exactly-once — fine since it's a diagnostic side channel, not the primary data path.

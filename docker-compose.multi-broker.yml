@@ -1,0 +1,104 @@
+# Optional override restoring the original 3-broker KRaft cluster (RF 3 / min ISR 2,
+# survives one broker dying). The resource-aware default (docker-compose.yml alone) is
+# single-broker -- see docs/implementation-plan.md's Phase 0 entry for why. Preserved
+# here verbatim as the original multi-broker README/resume-evidence claims ("3-broker
+# Kafka cluster survives a broker kill") depend on exactly this topology, not the
+# default one.
+#
+# Usage: docker compose -f docker-compose.yml -f docker-compose.multi-broker.yml up -d
+services:
+  kafka:
+    environment:
+      # Compose merges `environment` per-key across -f files, not wholesale -- these
+      # 6 keys are the only ones that differ from docker-compose.yml's single-node
+      # defaults; everything else (listeners, node ID, ports, ...) stays as the base
+      # file set it.
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+    depends_on:
+      kafka-2:
+        condition: service_started
+      kafka-3:
+        condition: service_started
+
+  kafka-2:
+    image: apache/kafka:3.8.0
+    container_name: kafka-2
+    ports:
+      - "29093:29093"
+    environment:
+      KAFKA_NODE_ID: 2
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:29093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+
+  kafka-3:
+    image: apache/kafka:3.8.0
+    container_name: kafka-3
+    ports:
+      - "29094:29094"
+    environment:
+      KAFKA_NODE_ID: 3
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:29094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+
+  # All 3 brokers, not just "kafka" -- with a 3-node KRaft quorum, "kafka" alone can't
+  # actually serve requests until enough of the quorum (2 of 3) is up, so waiting on
+  # just its container process is a weaker guarantee here than it is single-node.
+  schema-registry:
+    depends_on:
+      kafka-2:
+        condition: service_started
+      kafka-3:
+        condition: service_started
+
+  spark:
+    depends_on:
+      kafka-2:
+        condition: service_started
+      kafka-3:
+        condition: service_started
+
+  producer:
+    depends_on:
+      kafka-2:
+        condition: service_started
+      kafka-3:
+        condition: service_started
+
+  kafka-exporter:
+    depends_on:
+      kafka-2:
+        condition: service_started
+      kafka-3:
+        condition: service_started
+
+  lag-reporter:
+    depends_on:
+      kafka-2:
+        condition: service_started
+      kafka-3:
+        condition: service_started

@@ -132,6 +132,19 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    # wal_level=logical is a postmaster GUC -- it has to be set at server start, not via
+    # a SQL statement in sql/init/ (which runs after the server is already up). Required
+    # for Debezium's PostgreSQL connector (see sql/init/03_cdc_setup.sql, connectors/).
+    # max_wal_senders/max_replication_slots at 4 is generous for this single demo
+    # connector + slot; just avoids hitting the (low) Postgres defaults.
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_replication_slots=4
 
   spark:
     build:

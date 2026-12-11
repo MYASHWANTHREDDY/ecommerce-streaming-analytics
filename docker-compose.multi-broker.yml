@@ -102,3 +102,14 @@ services:
         condition: service_started
       kafka-3:
         condition: service_started
+
+  debezium-connect:
+    environment:
+      CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      STATUS_STORAGE_REPLICATION_FACTOR: 3
+    depends_on:
+      kafka-2:
+        condition: service_started
+      kafka-3:
+        condition: service_started

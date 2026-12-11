@@ -146,6 +146,33 @@ services:
       - -c
       - max_replication_slots=4
 
+  # Kafka Connect distributed worker, bundling the Debezium PostgreSQL connector --
+  # the official `debezium/connect` image ships the connector preinstalled, no
+  # separate plugin-install step. Internal Connect topics (config/offset/status) are
+  # created by Connect itself on first start; *_REPLICATION_FACTOR=1 matches this
+  # compose file's single-broker default (RF 3 under docker-compose.multi-broker.yml,
+  # overridden there same as the broker's own RF).
+  debezium-connect:
+    image: debezium/connect:3.0.0.Final
+    container_name: debezium-connect
+    depends_on:
+      kafka:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: debezium-connect
+      CONFIG_STORAGE_TOPIC: debezium_connect_configs
+      OFFSET_STORAGE_TOPIC: debezium_connect_offsets
+      STATUS_STORAGE_TOPIC: debezium_connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+    restart: on-failure
+
   spark:
     build:
       context: .

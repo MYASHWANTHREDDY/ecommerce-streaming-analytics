@@ -1,0 +1,111 @@
+# Decisions — CDC upgrade
+
+Each entry: decision, alternatives considered, rationale, limitations. See
+`docs/implementation-plan.md` for the phase-by-phase gap analysis these decisions
+support.
+
+## Single-broker Kafka by default; 3-broker kept as an opt-in profile
+
+**Alternatives:** keep 3 brokers as the unconditional default (as the pre-CDC repo had
+it); drop multi-broker support entirely.
+
+**Rationale:** the zero-cost spec's resource-aware contract explicitly asks for a
+single-broker/single-executor starting point, with the multi-broker setup preserved as
+optional, not deleted. Running 3 Kafka brokers unconditionally plus the new CDC
+services (Debezium Connect, a second Spark job) on an 8.3GB Docker Desktop VM left
+little headroom. `docker-compose.multi-broker.yml` restores the exact original 3-broker
+RF3/minISR2 topology verbatim, selected by passing `-f` twice (`make up-multi-broker`).
+
+**Limitation:** the two compose files must be kept in sync by hand if the base `kafka`
+service's non-replication settings ever change (ports, listeners, image tag) — Compose
+has no native "profile" primitive for swapping an entire service's topology, only
+per-key merges across `-f` files.
+
+## All host ports bound to `127.0.0.1`
+
+**Alternatives:** leave Docker's default `0.0.0.0` binding (original repo's behavior).
+
+**Rationale:** the zero-cost policy section explicitly requires "bind any required UI
+to localhost" and "No public tunnels or exposure of local databases" — this is a direct
+compliance fix, not a judgment call. Every port (Kafka, Schema Registry, Postgres,
+Airflow webserver, kafka-exporter, Prometheus, Grafana) now binds `127.0.0.1:<port>`.
+
+**Limitation:** none functionally — `localhost` resolves to `127.0.0.1`, so every
+documented host-side command (`psql -h localhost`, `curl localhost:8081`, ...) is
+unaffected. Only reachability from other machines on the same network changes.
+
+## Spark pinned to 4.1.0 for the new CDC job, not 4.1.2
+
+**Alternatives:** keep 4.1.2 and assume Delta's "built for 4.1.0" claim holds for the
+4.1.x patch line; use Spark 4.0.1 (Delta's other explicitly-supported version).
+
+**Rationale:** Delta Lake 4.1.0's own release notes name 4.1.0 and 4.0.1 specifically
+and say nothing about 4.1.2 or any other patch version. Rather than assume patch-level
+compatibility, the new `spark-cdc` service pins the exact tested combination
+(`apache/spark:4.1.0-python3` + `delta-spark==4.1.0` + matching Maven `--packages`).
+
+**Limitation:** this only affects the *new* CDC job (`streaming/stream_cdc_bronze.py`,
+`streaming/Dockerfile.cdc`) — the existing `spark`/`stream_orders.py` service is left on
+4.1.2, untouched, since it doesn't use Delta and changing it carries upgrade risk with
+zero compatibility benefit.
+
+## `pyspark` pinned explicitly alongside `delta-spark` in the CDC image
+
+**Alternatives:** `pip install delta-spark==4.1.0` alone and accept whatever `pyspark`
+version pip's resolver picks.
+
+**Rationale:** found empirically, not assumed — `delta-spark==4.1.0` declares an
+unbounded `pyspark>=4.0.1` dependency, which resolved to `pyspark==4.2.1` (the newest
+available at build time), a newer Python driver than the image's actual Spark 4.1.0
+JVM. `pip install pyspark==4.1.0 delta-spark==4.1.0` pins both to the exact verified
+version.
+
+**Limitation:** this pin has to be bumped by hand if Delta/Spark versions are ever
+upgraded together; there's no automated check that they stay matched.
+
+## Debezium CDC topics use plain JSON, not Avro/Schema Registry
+
+**Alternatives:** route Debezium through the existing Confluent Schema Registry with
+the Avro converter, matching the existing `orders`/`order_shipped` topics' convention.
+
+**Rationale:** Debezium's own envelope schema (before/after struct shape, optional
+fields, snapshot/tombstone variants) evolves independently of this project's business
+schema and has real schema-evolution subtleties (nullable unions, `before`/`after`
+record naming) that add meaningfully more complexity than this spec's correctness bar
+needs. Plain JSON keeps the envelope directly inspectable (`kafka-console-consumer`
+without an Avro deserializer) and sidesteps that evolution problem entirely.
+
+**Limitation:** JSON is larger on the wire than Avro and has no registry-enforced
+contract — a producer-side Debezium config mistake could in principle change the
+envelope shape without any compile/serialize-time rejection the way the Avro path's
+Schema Registry provides. Documented as an accepted tradeoff, not hidden.
+
+## `decimal.handling.mode=string` for the Debezium connector
+
+See `docs/data-contracts.md` — found and fixed as a real bug (default `precise` mode +
+`schemas.enable=false` made `total_amount` undecodable base64 bytes with no scale
+metadata). `string` mode keeps money values fixed-point-exact and human-readable
+without requiring the embedded-schema JSON payload.
+
+## `REPLICA IDENTITY DEFAULT` (not `FULL`) on `ops.orders`
+
+**Alternatives:** `ALTER TABLE ops.orders REPLICA IDENTITY FULL`, giving Debezium a
+complete `before` image on every `UPDATE`/`DELETE`.
+
+**Rationale:** confirmed empirically that `DEFAULT` only logs the primary key in the
+old-row image, with every other `before` field on `UPDATE`/`DELETE` showing a
+type-default placeholder, not the actual prior value. This pipeline's Silver design
+only needs `op`/`after`/the key to drive current-state MERGE and soft-deletes — it
+never diffs `before` against `after` — so `FULL`'s roughly-doubled WAL volume buys
+nothing here.
+
+**Limitation:** if a future requirement needs genuine audit-quality "what did this row
+look like before the update" history, this decision would need to be revisited and
+`REPLICA IDENTITY FULL` enabled.
+
+## `order_items` / `payments` deferred
+
+Per spec §3's explicit permission to start narrow: only `ops.orders` exists so far.
+`order_items`/`payments` are added only once snapshot/insert/update/delete/replay
+correctness is demonstrated end-to-end on `orders` alone (tracked as `planned` in
+`docs/implementation-plan.md`, not silently dropped from scope).

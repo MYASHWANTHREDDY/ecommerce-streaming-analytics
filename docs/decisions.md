@@ -109,3 +109,39 @@ Per spec §3's explicit permission to start narrow: only `ops.orders` exists so 
 `order_items`/`payments` are added only once snapshot/insert/update/delete/replay
 correctness is demonstrated end-to-end on `orders` alone (tracked as `planned` in
 `docs/implementation-plan.md`, not silently dropped from scope).
+
+## No separate `silver_order_events` table — `bronze_cdc` serves that role directly
+
+**Alternatives:** a dedicated, typed Delta table (or dbt-managed view) projecting
+Bronze's raw JSON `before`/`after` strings into real columns, as a stable "logical event
+identity" layer distinct from both the raw envelope and the current-state Silver table.
+
+**Rationale:** `bronze_cdc` is already append-only and immutable per row (one row per
+Debezium change event, never updated after being written) — exactly the properties a
+"logical event identity" grain needs. `mart_order_status` reads it directly via
+`json_extract_string()` at query time rather than maintaining a second copy of the same
+history with no new information in it.
+
+**Limitation:** every consumer of event-level history has to know the raw JSON shape
+and re-parse it (no enforced typed schema); if a second real consumer shows up wanting
+typed columns, materializing a typed projection becomes worth the storage duplication
+it currently avoids.
+
+## `mart_order_status` buckets by UTC epoch-day arithmetic, not `to_timestamp(...)::DATE`
+
+**Alternatives:** `CAST(to_timestamp(source_ts_ms / 1000.0) AS DATE)`, the more
+"obvious" DuckDB expression.
+
+**Rationale:** found empirically, not assumed — that cast resolves through DuckDB's
+session `TimeZone` setting. Running the identical query against the identical real
+Bronze data gave different `event_date` values for ~40 rows near a UTC day boundary
+depending on where it ran: the host's DuckDB (session timezone `America/Chicago`)
+bucketed every row into one calendar date, while the containerized dbt run bucketed the
+same rows across two dates. An incremental mart whose own grain shifts depending on
+which machine runs it can't be trusted. `date '1970-01-01' + source_ts_ms/86400000`
+computes the UTC calendar date from the epoch value directly, with no timezone
+resolution step at all.
+
+**Limitation:** every event is now bucketed by UTC calendar date regardless of where
+the business actually operates; a future requirement for "business-local day boundaries"
+would need an explicit, documented timezone conversion, not implicit session state.

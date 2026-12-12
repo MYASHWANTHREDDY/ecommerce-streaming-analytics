@@ -60,3 +60,27 @@ CREATE TABLE IF NOT EXISTS marts.channel_performance (
     avg_order_value    NUMERIC(18, 2),
     PRIMARY KEY (event_date, sales_channel, order_priority)
 );
+
+-- CDC-sourced mart (dbt/models/marts/mart_order_status.sql) -- grain is
+-- (event_date, order_status): count of orders that reached that status on that date,
+-- computed incrementally from bronze_cdc's immutable event history.
+CREATE TABLE IF NOT EXISTS marts.mart_order_status (
+    event_date           DATE NOT NULL,
+    order_status         TEXT NOT NULL,
+    order_count          BIGINT,
+    last_processed_lsn   BIGINT,
+    PRIMARY KEY (event_date, order_status)
+);
+
+-- Tracks each incremental job's last-committed source position, per
+-- docs/implementation-plan.md's logical tables list. mart_order_status's own
+-- last_processed_lsn column (above) is what actually drives its incremental filter;
+-- this table is the dedicated audit/observability record of the same fact, updated by
+-- the same dbt run (see mart_order_status.sql's post-hook).
+CREATE TABLE IF NOT EXISTS marts.pipeline_progress (
+    job_name             TEXT NOT NULL,
+    last_committed_lsn   BIGINT,
+    run_id               TEXT,
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (job_name)
+);

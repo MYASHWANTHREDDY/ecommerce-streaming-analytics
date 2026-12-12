@@ -48,3 +48,13 @@ models:
         tests: [not_null]
       - name: order_priority
         tests: [not_null]
+
+  - name: mart_order_status
+    description: >
+      CDC-sourced (not event-replay): count of orders that reached each order_status
+      on each date, computed incrementally from bronze_cdc's event history.
+    columns:
+      - name: event_date
+        tests: [not_null]
+      - name: order_status
+        tests: [not_null]

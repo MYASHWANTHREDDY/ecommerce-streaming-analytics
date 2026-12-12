@@ -36,3 +36,14 @@ sources:
           order from one still active.
         meta:
           external_location: "delta_scan('{{ env_var('SILVER_ORDERS_CURRENT_PATH', '/data/silver_orders_current') }}')"
+      - name: bronze_cdc
+        description: >
+          Append-only raw CDC event history (streaming/stream_cdc_bronze.py) -- one
+          row per Debezium change event (create/update/delete), immutable once
+          written. mart_order_status reads this directly (not silver_orders_current)
+          because each event's own event_date/resulting-status never changes after
+          the fact, which is what makes that mart's incremental recompute correct
+          without needing to migrate rows between old/new buckets -- see
+          docs/decisions.md.
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_CDC_PATH', '/data/bronze_cdc') }}')"

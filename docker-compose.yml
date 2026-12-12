@@ -23,6 +23,8 @@ x-airflow-common: &airflow-common
     POSTGRES_PASSWORD: pipeline
     BRONZE_PATH: /data/bronze
     BRONZE_FULFILLMENT_PATH: /data/bronze_fulfillment
+    BRONZE_CDC_PATH: /data/bronze_cdc
+    SILVER_ORDERS_CURRENT_PATH: /data/silver_orders_current
     # Airflow "env var connection" convention (AIRFLOW_CONN_<CONN_ID>, URI-encoded),
     # registers postgres_default without a UI/CLI step. Same credentials as the
     # POSTGRES_* vars above -- used by export_to_bigquery.py's PostgresToGCSOperator.
@@ -51,6 +53,8 @@ x-airflow-common: &airflow-common
     - ./great_expectations:/opt/airflow/great_expectations
     - ./bronze:/data/bronze:ro
     - ./bronze_fulfillment:/data/bronze_fulfillment:ro
+    - ./bronze_cdc:/data/bronze_cdc:ro
+    - ./silver_orders_current:/data/silver_orders_current:ro
     # Mounts the whole (gitignored) directory rather than a single file, so `docker
     # compose up` doesn't fail before the key file exists -- export_to_bigquery.py DAG
     # runs will simply fail with a clear "no such file" until the key is placed here.
@@ -172,6 +176,67 @@ services:
       OFFSET_STORAGE_REPLICATION_FACTOR: 1
       STATUS_STORAGE_REPLICATION_FACTOR: 1
     restart: on-failure
+
+  # New CDC Bronze job (streaming/stream_cdc_bronze.py) -- separate image, separate
+  # Spark version (4.1.0, see streaming/Dockerfile.cdc), separate checkpoints/Delta
+  # paths from the existing `spark` service below. Does not touch or depend on the old
+  # pipeline's Avro/Parquet path at all.
+  spark-cdc:
+    build:
+      context: .
+      dockerfile: streaming/Dockerfile.cdc
+    container_name: spark-cdc
+    depends_on:
+      kafka:
+        condition: service_started
+      debezium-connect:
+        condition: service_started
+    environment:
+      KAFKA_BOOTSTRAP_INTERNAL: kafka:9092
+      KAFKA_TOPIC_CDC_ORDERS: cdc.ops.orders
+      BRONZE_CDC_PATH: /data/bronze_cdc
+      BRONZE_CDC_QUARANTINE_PATH: /data/bronze_cdc_quarantine
+      CHECKPOINT_ROOT: /data/checkpoints
+    volumes:
+      - ./streaming:/opt/spark-app
+      - ./bronze_cdc:/data/bronze_cdc
+      - ./bronze_cdc_quarantine:/data/bronze_cdc_quarantine
+      - ./checkpoints:/data/checkpoints
+      - ./ivy2-cache-cdc:/data/ivy2
+    restart: unless-stopped
+    command: >
+      /opt/spark/bin/spark-submit
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.0,io.delta:delta-spark_4.1_2.13:4.1.0
+      --conf spark.jars.ivy=/data/ivy2
+      /opt/spark-app/stream_cdc_bronze.py
+
+  # New CDC Silver job (streaming/stream_cdc_silver.py) -- same image as spark-cdc
+  # (both .py files are baked into streaming/Dockerfile.cdc), separate container,
+  # separate checkpoint. Reads Bronze as a Delta stream source, never touches Kafka.
+  spark-cdc-silver:
+    build:
+      context: .
+      dockerfile: streaming/Dockerfile.cdc
+    container_name: spark-cdc-silver
+    depends_on:
+      spark-cdc:
+        condition: service_started
+    environment:
+      BRONZE_CDC_PATH: /data/bronze_cdc
+      SILVER_ORDERS_CURRENT_PATH: /data/silver_orders_current
+      CHECKPOINT_ROOT: /data/checkpoints
+    volumes:
+      - ./streaming:/opt/spark-app
+      - ./bronze_cdc:/data/bronze_cdc:ro
+      - ./silver_orders_current:/data/silver_orders_current
+      - ./checkpoints:/data/checkpoints
+      - ./ivy2-cache-cdc:/data/ivy2
+    restart: unless-stopped
+    command: >
+      /opt/spark/bin/spark-submit
+      --packages io.delta:delta-spark_4.1_2.13:4.1.0
+      --conf spark.jars.ivy=/data/ivy2
+      /opt/spark-app/stream_cdc_silver.py
 
   spark:
     build:

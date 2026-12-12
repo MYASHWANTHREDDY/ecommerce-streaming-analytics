@@ -28,7 +28,7 @@
 
     "topic.creation.enable": "true",
     "topic.creation.default.replication.factor": "1",
-    "topic.creation.default.partitions": "1",
+    "topic.creation.default.partitions": "3",
 
     "tombstones.on.delete": "true",
     "heartbeat.interval.ms": "10000"

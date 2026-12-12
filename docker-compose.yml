@@ -398,6 +398,38 @@ services:
       - ./checkpoints:/data/checkpoints:ro
     restart: on-failure
 
+  # Polls Debezium Connect's REST status plus real row counts off the Bronze/Silver
+  # Delta tables and marts.pipeline_progress -- no existing exporter covers the CDC path
+  # (see monitoring/cdc_exporter/cdc_exporter.py's module docstring for why).
+  cdc-exporter:
+    build:
+      context: .
+      dockerfile: monitoring/cdc_exporter/Dockerfile
+    container_name: cdc-exporter
+    depends_on:
+      debezium-connect:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      CONNECT_URL: http://debezium-connect:8083
+      CONNECTOR_NAME: orders-connector
+      BRONZE_CDC_PATH: /data/bronze_cdc
+      BRONZE_CDC_QUARANTINE_PATH: /data/bronze_cdc_quarantine
+      SILVER_ORDERS_CURRENT_PATH: /data/silver_orders_current
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: analytics
+      POSTGRES_USER: pipeline
+      POSTGRES_PASSWORD: pipeline
+    ports:
+      - "127.0.0.1:9309:9309"
+    volumes:
+      - ./bronze_cdc:/data/bronze_cdc:ro
+      - ./bronze_cdc_quarantine:/data/bronze_cdc_quarantine:ro
+      - ./silver_orders_current:/data/silver_orders_current:ro
+    restart: on-failure
+
   prometheus:
     image: prom/prometheus:v3.11.1
     container_name: prometheus
@@ -405,6 +437,8 @@ services:
       kafka-exporter:
         condition: service_started
       spark:
+        condition: service_started
+      cdc-exporter:
         condition: service_started
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro

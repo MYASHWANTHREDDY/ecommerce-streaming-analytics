@@ -26,3 +26,9 @@ scrape_configs:
     metrics_path: /metrics/executors/prometheus/
     static_configs:
       - targets: ["spark:4040"]
+
+  # cdc_exporter.py -- connector up/down, Bronze/Silver/quarantine row counts,
+  # mart_order_status's committed LSN. See monitoring/cdc_exporter/ for why this exists.
+  - job_name: cdc
+    static_configs:
+      - targets: ["cdc-exporter:9309"]

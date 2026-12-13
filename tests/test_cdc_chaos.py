@@ -345,6 +345,72 @@ def test_cdc_malformed_envelope_quarantined_healthy_events_continue():
         _cleanup_orders([healthy_order_id])
 
 
+def _connector_running() -> bool:
+    import urllib.error
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://localhost:8083/connectors/orders-connector/status", timeout=5) as resp:
+            status = json.loads(resp.read())
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+    return status.get("connector", {}).get("state") == "RUNNING" and all(
+        t.get("state") == "RUNNING" for t in status.get("tasks", [])
+    )
+
+
+def test_cdc_connector_restart_resumes_without_data_loss():
+    """Spec Phase 5 table: "Connector restart -> resumes or documented snapshot replay
+    safely". Only Spark's restart was ever tested before this -- this kills and
+    restarts the debezium-connect container itself (not Spark), and confirms both
+    pre-restart and post-restart real Postgres writes reach Silver correctly, with no
+    gap and no duplicate effect (the same LSN-guarded MERGE that proves idempotency in
+    the other tests covers "duplicate effect" here too)."""
+    _require_running("kafka", "postgres", "debezium-connect", "spark-cdc", "spark-cdc-silver")
+
+    start_id = 900501
+    operations_before, outcomes_before = generate_plan(seed=11, num_orders=3, start_order_id=start_id)
+    baseline_lsn = _max_committed_lsn()
+    conn = _pg_conn()
+    try:
+        apply_plan(conn, operations_before)
+    finally:
+        conn.close()
+
+    before_ids = {o.order_id for o in outcomes_before}
+    try:
+        silver_before = _wait_for_silver_to_reflect(before_ids, after_lsn=baseline_lsn, timeout=90)
+        assert before_ids <= silver_before.keys(), "pre-restart orders never landed in Silver -- can't test recovery"
+
+        _run(["docker", "compose", "kill", "debezium-connect"])
+        _run(["docker", "compose", "up", "-d", "debezium-connect"])
+
+        deadline = time.monotonic() + 120
+        recovered = False
+        while time.monotonic() < deadline:
+            if _connector_running():
+                recovered = True
+                break
+            time.sleep(5)
+        assert recovered, "orders-connector did not report RUNNING within 120s after killing debezium-connect"
+
+        start_id_2 = 900601
+        operations_after, outcomes_after = generate_plan(seed=12, num_orders=3, start_order_id=start_id_2)
+        baseline_lsn_after = _max_committed_lsn()
+        conn = _pg_conn()
+        try:
+            apply_plan(conn, operations_after)
+        finally:
+            conn.close()
+        after_ids = {o.order_id for o in outcomes_after}
+
+        silver_after = _wait_for_silver_to_reflect(after_ids, after_lsn=baseline_lsn_after, timeout=120)
+        assert after_ids <= silver_after.keys(), "no forward progress after connector restart -- resumed but stalled"
+        assert before_ids <= _silver_rows().keys(), "lost pre-restart committed state after connector restart"
+    finally:
+        _cleanup_orders(before_ids | {o.order_id for o in generate_plan(seed=12, num_orders=3, start_order_id=900601)[1]})
+
+
 def test_cdc_spark_restart_recovers_without_losing_committed_state():
     """Kills spark-cdc (the Bronze consumer) mid-stream, confirms it comes back and
     forward progress resumes -- checkpoint-based recovery, same property

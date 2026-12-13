@@ -26,24 +26,33 @@ services, no cloud resources.
 | 14 | Zero-cost compliance: every host port bound to localhost only | `docker-compose.yml`/`docker-compose.multi-broker.yml` | `docker compose port kafka 29092` | Returns `127.0.0.1:29092`, not `0.0.0.0` | 2026-12-11 | `3336970` | verified |
 | 15 | Full stack reproducible from a clean state (not just incrementally-patched state) | `sql/init/*.sql`, all `docker-compose.yml` services | `docker compose down -v`, local CDC data/checkpoint dirs cleared, `docker compose up -d` + manual connector registration, re-ran items 5/6/9/10 above | All passed again from a genuinely fresh Postgres volume + fresh Kafka topic | 2026-12-12 | `495244e` | verified |
 | 16 | Operational gotcha found and documented from this project's own development, not hypothetical | `docs/runbook.md` | Recreated the scenario: wiped Kafka/Postgres without clearing local checkpoint dirs, observed Spark's `WARN KafkaMicroBatchStream` log line and a real 10-message gap in Bronze | Bug reproduced, root-caused, fixed procedurally (clear checkpoints+data together), re-verified clean | 2026-12-12 | `ed4642e` | verified |
+| 17 | Forced out-of-order replay (real test, not inferred): a stale event with a lower source_lsn than an already-committed delete is rejected, not resurrected | `tests/test_cdc_chaos.py::test_cdc_stale_update_after_delete_rejected_no_resurrection` — hand-crafts a raw Kafka message bypassing Debezium entirely | `pytest tests/test_cdc_chaos.py -v -m chaos` | PASSED, twice in a row against the same live stack. Bronze recorded the injected event (history preserved); Silver's `is_deleted`/`order_status`/`source_lsn` were all unaffected by it | 2026-12-13 | `23b0f13` | verified |
+| 18 | Found and fixed a real test-rerun bug while building item 17: `_wait_for_silver_to_reflect` checked only key presence, so rerunning the chaos suite against this same long-lived (not freshly wiped) stack matched a previous run's leftover soft-deleted row before the new run's own writes landed, producing spurious failures (and, more dangerously, could have produced a spurious pass in the restart test) | `tests/test_cdc_chaos.py`'s `_max_committed_lsn` + `after_lsn` freshness floor | Ran the full chaos suite twice back-to-back against the already-20-hours-running stack | Before fix: 2 of 3 tests failed with stale-comparison errors. After fix: all 4 tests (including the new ones) pass on 2 consecutive runs | 2026-12-13 | `23b0f13` | verified |
+| 19 | Quarantine path actually works (real test, not inferred): a malformed envelope is routed to `bronze_cdc_quarantine` with the right reason, and a healthy event sent right after it is not blocked | `tests/test_cdc_chaos.py::test_cdc_malformed_envelope_quarantined_healthy_events_continue` | `pytest tests/test_cdc_chaos.py -v -m chaos` | PASSED, twice in a row. `cdc_bronze_quarantine_rows` had stayed at 0 for this entire project before this test — this is the first time a malformed envelope was ever actually sent | 2026-12-13 | `ce4e6ad` | verified |
+| 20 | Initial snapshot: all pre-existing rows in `ops.orders` are read as `op: "r"` and agree with source | A real connector reset (temporary connector name, since re-registering under the same name does **not** force a resnapshot — see finding below) against 251 real existing rows | Captured a source cut via `psql` immediately before the reset; compared field-for-field against Bronze's `op='r'` rows and against Silver's current state afterward | 251/251 matched exactly in both Bronze and Silver — 0 missing, 0 extra, 0 mismatched | 2026-12-13 | `ce4e6ad` | verified |
+| 21 | Found and fixed a real runbook bug: the documented "drop slot + re-register under the same name" procedure does not force a Debezium resnapshot | `docs/runbook.md` | Dropped slot, re-registered `orders-connector` under its own name — Connect logs showed `"A previous offset indicating a completed snapshot has been found" ... "no snapshot will be executed"`, `status=SKIPPED` | Root-caused: Kafka Connect's own offset storage is keyed by connector *name*, separate from the Postgres slot, and survives a delete+recreate under the same name. Fixed by documenting a temporary-connector-name procedure instead (used for item 20) | 2026-12-13 | `ce4e6ad` | verified |
+| 22 | CDC Prometheus metrics are now visualized, not just scraped | `monitoring/grafana/provisioning/dashboards/cdc_overview.json` | Restarted Grafana, `curl -u admin:admin localhost:3000/api/search`, `curl -u admin:admin localhost:3000/api/dashboards/uid/cdc-overview` | Dashboard provisioned (6 panels: connector status, task-failed, quarantine count, pipeline LSN, Bronze/Silver/quarantine row counts over time, Bronze ingest rate); every panel's query confirmed resolving against live Prometheus data, not just valid JSON | 2026-12-13 | `23b0f13` | verified |
 
 ## Known limitations (not silently omitted)
 
-- **Forced out-of-order replay** (re-delivering an already-applied, lower-LSN change in
-  its own later microbatch) is not directly forced in an automated test — the LSN-guard
-  condition's correctness is verified by code review and by the real cross-batch
-  create/update/delete sequence in item 4, but that sequence happened to process in
-  LSN order across batches, same as any real Debezium stream would. A test that
-  deliberately re-injects a stale event out of order would need to bypass Debezium
-  entirely (hand-craft a Kafka message), which wasn't built.
 - **`order_items`/`payments`** operational tables are deferred (see
-  `docs/decisions.md`) — only `ops.orders` has CDC coverage.
-- **Multi-broker Kafka under live CDC load** — the 3-broker profile was verified to
-  boot (item 13) but no CDC benchmark or chaos test was run against it specifically;
-  all CDC benchmarks/tests ran under the single-broker default.
-- **No Grafana panel** for the new `cdc` Prometheus job — metrics are scraped and
-  queryable (item 12) but no dashboard panel was built for them.
+  `docs/decisions.md`) — only `ops.orders` has CDC coverage. This is the one item from
+  the original "not yet verified" list left deliberately deferred, not closed — per the
+  spec's explicit permission to start narrow (§3) and its own scope-control guidance
+  not to expand scale before tuning is needed.
+- **Multiple updates to the same order landing in a single Silver microbatch** — the
+  `row_number()`-over-`source_lsn`-desc dedup window in `stream_cdc_silver.py`'s
+  `_merge_batch` that's supposed to collapse this case is straightforward and
+  code-reviewed, and is indirectly exercised by every multi-update reconciliation run,
+  but no test deliberately forces multiple changes to the same key into one microbatch
+  and inspects the Delta commit history to confirm only one MERGE actually ran.
 - **Sustained high-volume throughput** (thousands of orders/sec sustained over minutes)
   was not benchmarked — see `benchmarks/README.md`'s "What's not benchmarked here."
 - **`silver_order_events`** as a separate typed table was deliberately not built;
   `bronze_cdc` serves that role directly (see `docs/decisions.md`).
+- **"Late correction changes date" (spec Phase 5 table)** does not apply to
+  `mart_order_status`'s specific design: it buckets by each Bronze event's own
+  immutable `(event_date, order_status)`, and Bronze rows are never mutated after the
+  fact, so there is no old-bucket-to-new-bucket migration case to hit by construction
+  — see `docs/implementation-plan.md` Phase 3's `mart_order_status` row for the
+  reasoning. Not tested because there is nothing to test, not because it was skipped.

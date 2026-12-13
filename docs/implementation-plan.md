@@ -109,18 +109,25 @@ Closed since the first pass (see `docs/resume-evidence.md` items 17-22 and
   (not freshly wiped) stack could match a previous run's stale leftover row. Fixed with
   an LSN-based freshness floor; the whole suite now passes on repeated reruns.
 
+Also attempted since, with explicit approval (it required wiping Kafka's volume):
+
+- **Multi-broker Kafka under live CDC load** — formed the real 3-node KRaft quorum
+  (`CurrentVoters: [1,2,3]`, confirmed) and ran the chaos suite against it. 3/5 tests
+  passed, then broker 1 restarted on its own with an empty metadata log ~5 minutes in
+  (likely memory pressure from 3 Kafka JVMs plus the rest of the stack on this
+  machine's fixed allocation), and separately surfaced that `cdc.ops.orders` is RF=1
+  regardless of broker count (the connector's own topic-creation setting doesn't
+  inherit the cluster's RF-3 default) — so the profile's resilience never actually
+  covered this topic. The single-broker default was restored and re-verified clean on
+  two consecutive full chaos-suite runs afterward. Real negative result, documented
+  rather than hidden or retried into a false pass — see `docs/resume-evidence.md`
+  items 23-24 and `benchmarks/README.md`.
+
 What remains genuinely open, not glossed over:
 
 - **`order_items`/`payments`** CDC coverage — deliberately deferred per spec §3's
   explicit permission to start narrow; `orders`-only correctness is what's demonstrated.
   This is the one item left *deferred by choice*, not left incomplete.
-- **Multi-broker Kafka under live CDC load** — the 3-broker profile boots correctly
-  (verified) but wasn't exercised with the CDC path's benchmark or chaos tests, only the
-  single-broker default was. Not attempted without approval: forming the 3-broker KRaft
-  quorum requires wiping Kafka's existing single-node data volume
-  (the single-node cluster metadata can't be upgraded to a 3-node quorum in place), and
-  the spec's resource-aware execution contract says to "avoid destructive volume
-  deletion unless explicitly approved."
 - **Same-microbatch dedup** (spec row 3) and **export-commit-then-failure** (spec row
   12) — both implemented and reasoned through, neither isolated with a dedicated forced
   test. See `docs/test-matrix.md` rows 3 and 12, and `docs/resume-evidence.md`'s "Known

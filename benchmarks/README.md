@@ -60,8 +60,39 @@ within the next trigger," not a slow cold-start. Reproduced as an automated test
   the zero-cost constraint's resource-aware-execution requirement make that an
   unrealistic thing to claim meaningfully from a laptop; the honest claim is the
   measured 50/200-order runs above, not an extrapolation.
-- **Multi-broker Kafka failure scenarios** (killing a broker mid-stream) — only
-  exercised under the single-broker default. `docker-compose.multi-broker.yml` restores
-  the original 3-broker topology and was verified to boot correctly
-  (`docs/implementation-plan.md`'s Phase 0 row) but a live broker-kill benchmark under
-  that profile wasn't run.
+- **Sustained throughput under the 3-broker profile** — attempted (with explicit
+  approval, since it required wiping Kafka's data volume to form the 3-node quorum) and
+  the result is a real, useful negative finding, not a benchmark number: 3 of the 5
+  `tests/test_cdc_chaos.py` scenarios passed normally (reconciliation, stale-replay,
+  quarantine), but ~5 minutes into the run, Kafka broker 1 (the `kafka` service)
+  restarted on its own — no test or manual action killed it — and came back with an
+  **empty KRaft log**, reporting itself as a solo `CurrentVoters: [1]` while brokers 2
+  and 3 still correctly saw the real `[1,2,3]` quorum (confirmed via
+  `kafka-metadata-quorum.sh describe --status` on both sides). The most likely cause is
+  memory pressure: this run had 3 Kafka JVMs, 2 Spark streaming jobs, Postgres, Airflow,
+  and the monitoring stack all running at once inside this machine's fixed 8.3GB RAM /
+  10 CPU Docker Desktop allocation (no OOM-kill log survived the restart to confirm it
+  directly). Whatever the exact trigger, this is exactly the scenario the project's own
+  resource-aware execution contract warns about: "scale to multiple workers only if
+  local resources permit," and the single-broker default exists precisely because this
+  machine's allocation doesn't reliably sustain more.
+- **A compounding design gap this surfaced**: `cdc.ops.orders` is created with
+  `topic.creation.default.replication.factor: "1"` in `connectors/orders-connector.json`
+  — a connector-level setting that does **not** inherit the cluster's
+  `KAFKA_DEFAULT_REPLICATION_FACTOR: 3` from `docker-compose.multi-broker.yml`.
+  Confirmed via `kafka-topics.sh --describe --topic cdc.ops.orders`: all 3 partitions
+  came back `ReplicationFactor: 1`. So even with 3 live brokers, the CDC topic itself
+  had zero replica redundancy — when broker 1's data vanished, Spark's Bronze job
+  (`stream_cdc_bronze.py`) hit a real `UnknownTopicOrPartitionException` for whichever
+  partition broker 1 held the sole replica of, and the whole streaming query terminated
+  (Spark does not retry that exception; `spark-cdc` crash-looped until manually
+  restarted). The 3-broker profile's advertised resilience does not automatically
+  extend to every topic on it — the topic's own replication factor has to actually use
+  the extra brokers. Not fixed here (would mean changing a setting the single-broker
+  default also uses, and single-broker correctly wants RF=1); logged as a real
+  trade-off to revisit if the multi-broker profile is ever made the default.
+- **Recovery**: the single-broker profile was restored cleanly afterward (`make down`,
+  clear `checkpoints/`/`bronze_cdc/`/`bronze_cdc_quarantine/`/`silver_orders_current/`
+  together per `docs/runbook.md`'s checkpoint-reset rule, `make up`, re-register the
+  connector) and the full chaos suite was re-run clean against it — see
+  `docs/resume-evidence.md` item 23 for the exact sequence and result.

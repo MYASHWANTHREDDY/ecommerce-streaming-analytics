@@ -35,3 +35,22 @@ mechanism they depend on, listed as open follow-ups in
 
 No row is marked verified based on code inspection alone without an actual command run
 against the real local stack, per the spec's evidence-ledger rule.
+
+## Multi-broker Kafka under live CDC load
+
+Attempted with explicit approval (forming the 3-node KRaft quorum requires wiping
+Kafka's data volume). Real result, not a clean pass: 3 of the 5 chaos tests passed
+normally, then Kafka broker 1 restarted unprompted with an empty metadata log about 5
+minutes in, desynchronizing from brokers 2/3 — most likely memory pressure from running
+3 Kafka JVMs alongside the rest of the stack on this machine's fixed resource
+allocation. This also surfaced that `cdc.ops.orders` is created with
+replication-factor 1 regardless of broker count (the connector's own
+`topic.creation.default.replication.factor` setting doesn't inherit the cluster's RF-3
+default), so the 3-broker profile's resilience never actually covered this specific
+topic. The single-broker default was restored afterward and re-verified clean on two
+consecutive full chaos-suite runs. See `docs/resume-evidence.md` items 23-24 and
+`benchmarks/README.md`'s "What's not benchmarked here" for the full writeup. Treated as
+a genuine, useful negative result — exactly the kind of thing the spec's "report any
+resource-constrained test as skipped or blocked, not passed" rule asks for — not as a
+13th/14th row retrofitted into the table above, since the spec's §7 scenarios are all
+Postgres/Spark-side, not Kafka-broker-count-side.

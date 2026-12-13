@@ -108,14 +108,7 @@ Or watch it in Grafana: `http://localhost:3000` (admin/admin) → **CDC Overview
 
 **CDC in action:**
 
-<!-- PLACEHOLDER: screenshot of the Grafana "CDC Overview" dashboard with live data.
-     Replace this file at docs/cdc-dashboard-screenshot.png. -->
-![CDC Overview dashboard — screenshot pending](docs/cdc-dashboard-screenshot.png)
-
-<!-- PLACEHOLDER: short demo GIF of the CDC pipeline in action (a Postgres UPDATE/DELETE
-     on ops.orders showing up in the CDC Overview dashboard within ~15s), same style as
-     the dashboard-demo.gif above. Replace this file at docs/cdc-demo.gif. -->
-![CDC pipeline demo — recording pending](docs/cdc-demo.gif)
+![CDC Overview dashboard](docs/cdc-dashboard-screenshot.png)
 
 ## Why these tools
 
@@ -274,6 +267,7 @@ Measured directly against this repo, not estimated:
 - Two CDC scenarios are implemented and reasoned through but not isolated by a dedicated forced test: multiple updates to the same order landing in a single Silver microbatch, and a downstream export failing after a Delta commit but before the watermark advances. See [docs/test-matrix.md](docs/test-matrix.md) rows 3 and 12.
 - Multi-broker Kafka under live CDC load was attempted, not just left aside: the real 3-node quorum was formed and the chaos suite run against it. 3 of 5 tests passed, then a broker restarted on its own with an empty metadata log about 5 minutes in — most likely memory pressure from running 3 Kafka JVMs plus the rest of the stack on a fixed 8.3GB/10-CPU allocation. This also surfaced that `cdc.ops.orders` is replication-factor 1 regardless of broker count, so the 3-broker profile's resilience never actually covered that topic. Reported as a real finding, not retried into a false pass — see [benchmarks/README.md](benchmarks/README.md). The single-broker default was restored and re-verified clean afterward.
 - Sustained high-volume CDC throughput wasn't benchmarked, only the measured 50/200-order runs above.
+- The CDC section has a dashboard screenshot but no demo GIF yet, unlike the original pipeline's `dashboard-demo.gif` — the screenshot was taken during a quiet moment (no traffic in flight), so there was nothing worth recording yet. Will add one from a run with live traffic.
 
 ## Production Readiness Roadmap
 

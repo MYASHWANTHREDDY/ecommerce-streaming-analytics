@@ -79,8 +79,29 @@ per scenario as each becomes testable, not planned-and-forgotten.
 
 ## Not yet verified / explicitly blocked
 
-Nothing is blocked yet. The only hard blocker found so far (no container runtime) is
-resolved. Compatibility questions above are resolved by pinning exact tested versions
-rather than assuming. The next step is Phase 1+2's vertical slice: Postgres logical
-replication → Debezium → Kafka → Spark → Delta Bronze, with real restart/duplicate
-tests, before any Silver/dbt work begins.
+Nothing is cost-blocked or environment-blocked — the only hard blocker found during
+this work (no container runtime) was resolved early, and every compatibility question
+was resolved by pinning exact tested versions rather than assuming. Phases 0-2 (resource
+profile, Postgres CDC, Bronze), Phase 3 (Silver, incremental dbt mart), and most of
+Phase 4 (Kafka partitioning, CDC metrics, bounded retries) are verified with real
+evidence — see `docs/resume-evidence.md` for the full ledger.
+
+What remains genuinely open, not glossed over:
+
+- **Phase 5's full 13-scenario test matrix and §8 benchmark protocol** weren't run as a
+  literal scripted checklist against every named scenario — `tests/test_cdc_chaos.py`
+  covers the two highest-value ones (full reconciliation, restart-recovery) as automated
+  tests, and `benchmarks/README.md` covers real latency/throughput/recovery-time
+  measurements, but a scenario-by-scenario pass/fail/skip table against the spec's exact
+  13 rows was not produced as a separate artifact.
+- **Forced out-of-order replay** (deliberately re-injecting a stale, already-applied
+  event in a later microbatch) — the LSN-guard's correctness is verified by code review
+  and by real cross-batch sequences that happened to arrive in order, not by a test that
+  bypasses Debezium to inject genuine disorder.
+- **`order_items`/`payments`** CDC coverage — deferred per spec §3's explicit permission
+  to start narrow; `orders`-only correctness is what's demonstrated.
+- **Multi-broker Kafka under live CDC load** — the 3-broker profile boots correctly
+  (verified) but wasn't exercised with the CDC path's benchmark or chaos tests, only the
+  single-broker default was.
+- **No Grafana panel** for the new CDC Prometheus metrics — scraped and queryable, not
+  visualized in a dashboard.

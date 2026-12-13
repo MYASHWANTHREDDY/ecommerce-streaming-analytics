@@ -19,3 +19,31 @@ sources:
           timestamps, not the dataset's static order_date/ship_date fields.
         meta:
           external_location: "read_parquet('{{ env_var('BRONZE_FULFILLMENT_PATH', '/data/bronze_fulfillment') }}/event_date=*/*.parquet', hive_partitioning = true)"
+
+  - name: cdc
+    description: >
+      Postgres CDC pipeline (docs/implementation-plan.md Phase 1+2/3) -- Delta tables
+      written by streaming/stream_cdc_bronze.py and stream_cdc_silver.py. Read via
+      DuckDB's `delta` extension (delta_scan), never read_parquet -- these are real
+      Delta tables with a transaction log, and globbing their Parquet files directly
+      would risk reading uncommitted/superseded files. See
+      docs/implementation-plan.md's Phase 0 compatibility entry.
+    tables:
+      - name: silver_orders_current
+        description: >
+          One row per order_id, latest known state after Spark's idempotent
+          MERGE (stream_cdc_silver.py) -- is_deleted distinguishes a soft-deleted
+          order from one still active.
+        meta:
+          external_location: "delta_scan('{{ env_var('SILVER_ORDERS_CURRENT_PATH', '/data/silver_orders_current') }}')"
+      - name: bronze_cdc
+        description: >
+          Append-only raw CDC event history (streaming/stream_cdc_bronze.py) -- one
+          row per Debezium change event (create/update/delete), immutable once
+          written. mart_order_status reads this directly (not silver_orders_current)
+          because each event's own event_date/resulting-status never changes after
+          the fact, which is what makes that mart's incremental recompute correct
+          without needing to migrate rows between old/new buckets -- see
+          docs/decisions.md.
+        meta:
+          external_location: "delta_scan('{{ env_var('BRONZE_CDC_PATH', '/data/bronze_cdc') }}')"

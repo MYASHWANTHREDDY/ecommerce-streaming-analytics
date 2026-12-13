@@ -1,0 +1,100 @@
+{
+  "title": "CDC Overview",
+  "uid": "cdc-overview",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Connector status",
+      "description": "cdc_connector_up from monitoring/cdc_exporter/cdc_exporter.py, polled from Debezium Connect's own REST status endpoint. 1 = RUNNING, 0 = anything else.",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "RUNNING", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "cdc_connector_up", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Connector task failed",
+      "description": "cdc_connector_task_failed -- 1 if the Debezium connector's task is in a FAILED state.",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "OK", "color": "green" }, "1": { "text": "FAILED", "color": "red" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        }
+      },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "cdc_connector_task_failed", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Quarantine count",
+      "description": "cdc_bronze_quarantine_rows -- real row count from bronze_cdc_quarantine (malformed Debezium envelopes), queried live via delta_scan, not a derived rate.",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }] }
+        }
+      },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "cdc_bronze_quarantine_rows", "refId": "A" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Pipeline progress (committed LSN)",
+      "description": "cdc_pipeline_progress_lsn -- marts.pipeline_progress's last_committed_lsn, the dbt post-hook's own durable watermark for mart_order_status. A flat line while source traffic continues means the dbt/Airflow side has stalled, not the streaming path.",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "cdc_pipeline_progress_lsn", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Bronze / Silver / quarantine row counts",
+      "description": "cdc_bronze_rows, cdc_silver_orders_current_rows, cdc_bronze_quarantine_rows over time -- real counts via delta_scan, not Kafka offsets. Bronze should only ever grow (append-only); Silver tracks distinct orders (soft-deleted rows included).",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "cdc_bronze_rows", "legendFormat": "bronze_cdc rows", "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "cdc_silver_orders_current_rows", "legendFormat": "silver_orders_current rows", "refId": "B" },
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "cdc_bronze_quarantine_rows", "legendFormat": "quarantine rows", "refId": "C" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Bronze ingest rate (rows/min)",
+      "description": "rate of growth of cdc_bronze_rows -- approximates Debezium-event throughput reaching Bronze, same offset-delta-rate technique Pipeline Overview's Message Throughput panel uses for the Avro path (no native Spark Structured Streaming rows/sec metric is exposed on a Prometheus path -- see monitoring/prometheus.yml's comment on the spark job).",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 12 },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "prometheus" }, "expr": "rate(cdc_bronze_rows[5m]) * 60", "legendFormat": "bronze rows/min", "refId": "A" }
+      ]
+    }
+  ]
+}

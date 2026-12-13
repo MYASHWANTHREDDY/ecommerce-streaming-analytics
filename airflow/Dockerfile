@@ -5,6 +5,11 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 # Bakes the DuckDB postgres extension in at build time so containers don't need
 # internet access at DAG-run time (mirrors the ivy2-cache pattern from streaming/).
 RUN python -c "import duckdb; c = duckdb.connect(); c.execute('INSTALL postgres')"
+# Same reasoning, for the new CDC-sourced dbt models: delta_scan() against the Spark
+# jobs' Delta tables (bronze_cdc, silver_orders_current), never a plain Parquet glob
+# over a Delta directory -- see docs/implementation-plan.md's Phase 0 compatibility
+# entry for why this extension (not raw Parquet) is required for those sources.
+RUN python -c "import duckdb; c = duckdb.connect(); c.execute('INSTALL delta')"
 
 # dbt-core/dbt-duckdb go in an isolated venv, NOT airflow/requirements.txt --
 # they pin their own dependency set (jinja2, click, protobuf, etc.) that
@@ -23,4 +28,5 @@ RUN python -m venv /opt/dbt-venv && \
 # its own separate `duckdb` package/version, so the extension has to be baked
 # in for that copy too -- it is not shared with the airflow-level duckdb install.
 RUN /opt/dbt-venv/bin/python -c "import duckdb; c = duckdb.connect(); c.execute('INSTALL postgres')"
+RUN /opt/dbt-venv/bin/python -c "import duckdb; c = duckdb.connect(); c.execute('INSTALL delta')"
 USER airflow

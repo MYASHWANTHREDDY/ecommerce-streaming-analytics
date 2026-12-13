@@ -1,10 +1,32 @@
 # Streaming E-Commerce Analytics Pipeline
 
 [![CI](https://github.com/MYASHWANTHREDDY/ecommerce-streaming-analytics/actions/workflows/ci.yml/badge.svg)](https://github.com/MYASHWANTHREDDY/ecommerce-streaming-analytics/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/MYASHWANTHREDDY/ecommerce-streaming-analytics)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](requirements.txt)
+[![Docker Compose](https://img.shields.io/badge/docker-compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 
-A real-time event pipeline for e-commerce order analytics — Kafka + Avro/Schema Registry, Spark Structured Streaming, Airflow, dbt, Great Expectations, Prometheus/Grafana, a BigQuery export, and a Streamlit dashboard, all wired together with Docker Compose.
+A real-time event pipeline for e-commerce order analytics — Kafka + Avro/Schema Registry, Spark Structured Streaming, Airflow, dbt, Great Expectations, Prometheus/Grafana, a BigQuery export, and a Streamlit dashboard, all wired together with Docker Compose. Alongside it, a second pipeline does real PostgreSQL change data capture via Debezium — see [Transactional CDC upgrade](#transactional-cdc-upgrade).
 
 **Hosted demo:** https://ecommerce-streaming-analytics.streamlit.app/ (static snapshot, synced periodically from the real pipeline — see [Hosted dashboard](#hosted-dashboard) below)
+
+<details>
+<summary><strong>Contents</strong></summary>
+
+- [Quick Start](#quick-start)
+- [Architecture](#architecture)
+- [Transactional CDC upgrade](#transactional-cdc-upgrade)
+- [Why these tools](#why-these-tools)
+- [Tech Stack](#tech-stack)
+- [Key Features](#key-features)
+- [Getting Started](#getting-started)
+- [Testing](#testing)
+- [Hosted dashboard](#hosted-dashboard)
+- [Dataset](#dataset)
+- [By the numbers](#by-the-numbers)
+- [Limitations](#limitations)
+- [Production Readiness Roadmap](#production-readiness-roadmap)
+
+</details>
 
 ## Quick Start
 
@@ -34,7 +56,7 @@ Visit `http://localhost:8501` to watch order metrics update in real time.
 [Producer] --schema--> [Schema Registry]
     |             \
     v              \--(delayed order_shipped, separate topic)
-[Kafka: orders (Avro), 3 brokers] --> [Spark Structured Streaming] --> [Bronze Parquet] + [Postgres: live_order_metrics]
+[Kafka: orders (Avro), 1 broker by default / 3 under the multi-broker profile] --> [Spark Structured Streaming] --> [Bronze Parquet] + [Postgres: live_order_metrics]
                                       |         \
                                       v          \--(stream-stream join)--> [Bronze Fulfillment Parquet]
                           [Kafka: orders_dlq] (bad records + reason)
@@ -58,9 +80,35 @@ Visit `http://localhost:8501` to watch order metrics update in real time.
 
 **Serving layer:** A Streamlit dashboard — a Live tab reading the speed layer, an Analytics tab reading the batch layer — running locally against the real pipeline, or hosted on Streamlit Community Cloud against a periodically-synced snapshot.
 
+## Transactional CDC upgrade
+
+A second, independent pipeline added alongside the one above: real PostgreSQL change
+data capture via Debezium, not a replayed CSV. `ops.orders` → Debezium (logical
+replication) → Kafka (3 partitions, keyed by `order_id`) → Spark Bronze (append-only
+Delta) → Spark Silver (idempotent, LSN-guarded `MERGE` into a current-state table) →
+an incremental dbt mart that recomputes only the buckets new events actually touch.
+
+| Doc | What's in it |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | Full CDC architecture + diagram |
+| [docs/implementation-plan.md](docs/implementation-plan.md) | Gap analysis against the upgrade spec, phase by phase |
+| [docs/test-matrix.md](docs/test-matrix.md) | All 14 scenarios from the spec's correctness/failure test table, each mapped to real evidence |
+| [docs/resume-evidence.md](docs/resume-evidence.md) | Every verified claim, with the command that verified it (24 entries) |
+| [docs/decisions.md](docs/decisions.md) | Design tradeoffs and why |
+| [docs/runbook.md](docs/runbook.md) | Operating it — startup, resets, the checkpoint/topic-recreation gotcha found the hard way |
+| [benchmarks/README.md](benchmarks/README.md) | Real measured latency/throughput/recovery-time, not targets |
+
+Quick check it's real, not simulated:
+```bash
+docker compose exec postgres psql -U pipeline -d analytics -c "UPDATE ops.orders SET order_status='shipped' WHERE order_id=1;"
+curl localhost:9309/metrics   # cdc_silver_orders_current_rows, cdc_pipeline_progress_lsn, etc.
+```
+
+Or watch it in Grafana: `http://localhost:3000` (admin/admin) → **CDC Overview** dashboard (connector status, Bronze/Silver/quarantine row counts, pipeline LSN) alongside the original pipeline's **Pipeline Overview** dashboard.
+
 ## Why these tools
 
-- **Kafka, 3 brokers in KRaft mode** as the ingestion buffer — decouples the producer's pace from whatever's consuming it, gives durable replay, and makes a dead-letter pattern natural (bad records get their own topic instead of being dropped). Replication factor 3 / min ISR 2 means the cluster tolerates a broker dying without losing data or blocking writes — tested by actually killing a broker mid-stream and watching writes keep going through.
+- **Kafka in KRaft mode** as the ingestion buffer — decouples the producer's pace from whatever's consuming it, gives durable replay, and makes a dead-letter pattern natural (bad records get their own topic instead of being dropped). `make up` runs a single broker by default (RF 1) to keep the laptop resource footprint down now that the stack also runs Debezium/CDC services alongside it; `docker compose -f docker-compose.yml -f docker-compose.multi-broker.yml up -d` restores the original 3-broker cluster (RF 3 / min ISR 2), which tolerates a broker dying without losing data or blocking writes — tested by actually killing a broker mid-stream and watching writes keep going through. The single-broker default cannot and does not claim that resilience property; only the multi-broker profile does.
 - **Avro + Schema Registry, not raw JSON** — the primary `orders` topic carries a registered schema, so a producer sending a malformed record (missing a required field, wrong type) gets rejected client-side before it ever reaches Kafka, instead of quietly polluting the topic. That does mean a schema can't catch everything — negative prices, absurd values, or a ship date before the order date are all schema-valid but still wrong, so Spark still runs its own semantic checks on top.
 - **Spark Structured Streaming** for the speed layer — native Kafka source/sink, and checkpoint-based recovery means killing the Spark container and bringing it back resumes from the last committed offset instead of reprocessing or losing data.
 - **Airflow 2.x with `LocalExecutor`, not Airflow 3** — Airflow 3's `LocalExecutor` needs an api-server, scheduler, dag-processor, and triggerer all running at once, which felt like a lot of extra containers for what's really just two hourly DAGs.
@@ -74,12 +122,13 @@ Visit `http://localhost:8501` to watch order metrics update in real time.
 
 ## Tech Stack
 
-- **Ingestion:** Apache Kafka 3.8.0, 3-broker KRaft cluster (no ZooKeeper) + Confluent Schema Registry, Avro
+- **Ingestion:** Apache Kafka 3.8.0, single-broker KRaft by default (no ZooKeeper), 3-broker KRaft cluster under the `docker-compose.multi-broker.yml` profile, + Confluent Schema Registry, Avro
 - **Streaming:** Apache Spark Structured Streaming
 - **Orchestration:** Apache Airflow (LocalExecutor), 2 hourly DAGs
 - **Transformation:** dbt (dbt-duckdb)
 - **Data Quality:** Great Expectations
-- **Storage:** PostgreSQL 16 + Parquet (bronze layer)
+- **Storage:** PostgreSQL 16 + Parquet (bronze layer); Delta Lake (CDC bronze/silver, see [Transactional CDC upgrade](#transactional-cdc-upgrade))
+- **CDC:** Debezium (Kafka Connect, PostgreSQL logical replication)
 - **Cloud:** GCP (GCS + BigQuery export), Neon Postgres (hosted dashboard snapshot)
 - **Monitoring:** Prometheus + Grafana
 - **CI:** GitHub Actions
@@ -89,7 +138,7 @@ Visit `http://localhost:8501` to watch order metrics update in real time.
 
 ## Key Features
 
-1. Producer replays a dataset as Avro-encoded events into a 3-broker Kafka cluster at a configurable rate, deliberately corrupting ~2% of records across 5 distinct failure modes to exercise the quality checks downstream.
+1. Producer replays a dataset as Avro-encoded events into Kafka at a configurable rate, deliberately corrupting ~2% of records across 5 distinct failure modes to exercise the quality checks downstream.
 2. Schema Registry rejects structurally invalid records (missing/wrong-typed fields) at serialize time; Spark separately catches the corruption Avro can't — negative values, absurd magnitudes, cross-field inconsistencies, bad date ordering — and routes it to a dead-letter topic tagged with the specific reason.
 3. A separate `order_shipped` event arrives on its own topic a few seconds after each order; Spark's stream-stream join computes fulfillment time from the two timestamps.
 4. 1-minute windowed aggregations by region and sales channel, written to Postgres.
@@ -165,8 +214,9 @@ docker compose exec kafka /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-se
 
 ## Testing
 
-- `make test` — 15 unit tests for the producer's event/corruption logic and the Avro serializer's rejection behavior. No Docker needed, runs in about a second and a half.
+- `make test` — 22 unit tests: the producer's event/corruption logic, the Avro serializer's rejection behavior, and the CDC workload generator's determinism. No Docker needed, runs in about a second.
 - `make chaos-test` — kills the Spark container mid-stream and confirms it resumes from checkpoint with no data loss or duplicate processing, then re-runs the gold-marts build twice to check idempotence. Needs `make up` first; both tests together take under 6 minutes, most of it built-in waiting for 1-minute windows to close.
+- `pytest tests/test_cdc_chaos.py -v -m chaos` — 5 real integration tests against the live stack: end-to-end reconciliation (a deterministic workload's expected outcomes vs. Silver's actual state), a hand-crafted stale-replay event rejected without resurrecting a deleted order, a malformed envelope correctly quarantined without blocking healthy events behind it, and both a `debezium-connect` and a `spark-cdc` kill/restart with no data loss. Needs `make up` plus the CDC connector registered (see [docs/runbook.md](docs/runbook.md)); all 5 pass in ~2 minutes and are safe to rerun back-to-back against an already-running stack.
 - GitHub Actions runs the unit test suite plus a `docker compose config` validation on every push.
 
 ## Hosted dashboard
@@ -184,16 +234,22 @@ The producer converts rows into Avro events with fresh timestamps and deliberate
 Measured directly against this repo, not estimated:
 
 - **~4,500-5,000 events/sec** sustained from a single producer process against local Kafka, uncapped rate.
-- **15 unit tests** in ~1.5s, **2 integration/chaos tests** (restart-recovery + idempotence) in under 6 minutes total, all currently green.
+- **22 unit tests** in ~1s, **2 integration/chaos tests** (restart-recovery + idempotence) in under 6 minutes, plus **5 CDC integration/chaos tests** (reconciliation, stale-replay rejection, quarantine, connector restart, Spark restart) in ~2 minutes — all currently green, and the CDC suite is verified safe to rerun back-to-back against an already-running stack.
 - **5 dbt models, 19 schema tests**, rebuilding 5 gold marts from full bronze history every run.
 - **5 corruption variants**, each landing in the dead-letter topic tagged with its own reason — confirmed by consuming the DLQ directly and tallying reasons against what the producer actually sent.
 - CI green on every push, consistently finishing in under 35 seconds.
-- **3-broker Kafka cluster survives a broker kill** — kept producing through a live `kafka-3` outage with zero failed writes (min ISR 2 of 3), confirmed via `kafka-metadata-quorum.sh`.
+- **3-broker Kafka cluster survives a broker kill** (under the multi-broker profile, not the single-broker default) — kept producing through a live `kafka-3` outage with zero failed writes (min ISR 2 of 3), confirmed via `kafka-metadata-quorum.sh`.
 - **Fulfillment time is a real measurement, not a placeholder**: a test batch with an 8-12 second ship delay produced `fulfillment_seconds` values landing cleanly in `[8, 12]` in the gold mart, checked by querying `marts.fulfillment_time` directly.
+- **CDC end-to-end latency (Postgres commit → visible in Silver)**: P50 ~14-15s, P95 ~14-15s across two real runs (50 and 200 orders), zero missing records in either — full writeup and reproduction commands in [benchmarks/README.md](benchmarks/README.md).
+- **CDC restart recovery, measured**: 14 seconds from `docker compose kill spark-cdc` to the next real event being correctly processed, not an assumption.
+- **CDC topic partitioning verified, not just configured**: 3 partitions, keys (`order_id`) distributed across all of them, and one order's full create→update→update sequence confirmed to stay on a single partition (ordering preserved).
+- **CDC initial snapshot verified against real existing data**: 251/251 pre-existing `ops.orders` rows matched a source cut exactly, field-for-field, after a fresh connector resnapshot — in both Bronze and Silver.
+- **CDC quarantine path verified, not just implemented**: a hand-crafted malformed envelope was actually routed to `bronze_cdc_quarantine` with the right reason, and a healthy event sent right behind it still processed normally.
+- **11 of the upgrade spec's 14 correctness/failure test scenarios verified** with real, reproducible evidence; the other 3 are either not applicable to this design (documented why) or implemented but not isolated by a dedicated forced test — see [docs/test-matrix.md](docs/test-matrix.md) for the row-by-row breakdown.
 
 ## Limitations
 
-- Kafka's own data (topics) has no fault tolerance below the broker level — 3 brokers survive one node dying, but there's still a single Postgres, single Schema Registry, etc. This is a resilience demo at the Kafka layer specifically, not a fully HA stack.
+- Kafka's own data (topics) has no fault tolerance below the broker level in the default single-broker mode, and even under the multi-broker profile (3 brokers survive one node dying) there's still a single Postgres, single Schema Registry, etc. This is a resilience demo at the Kafka layer specifically, under the multi-broker profile, not a fully HA stack and not the default.
 - Spark's built-in Prometheus servlet only exposes per-executor JVM/task stats, not structured-streaming query metrics (batch latency, rows/sec) — those exist internally but aren't on any Prometheus-format path without a custom metrics sink.
 - The consumer-lag metric is a real signal but an indirect one: `lag-reporter` republishes the offset Spark's own checkpoint already committed, rather than Spark itself participating in a consumer group. It accurately reflects how far behind Spark's bronze sink is, but it's reading that state secondhand, not observing consumption directly.
 - The dead-letter sink is at-least-once, not exactly-once — fine since it's a diagnostic side channel, not the primary data path.
@@ -203,6 +259,10 @@ Measured directly against this repo, not estimated:
 - No dashboard auth. The hosted version is read-only and shows non-sensitive demo data, so this hasn't mattered in practice.
 - Single-node Spark — demonstrates the Structured Streaming API correctly, not distributed scale.
 - The hosted dashboard's snapshot only updates when I manually run the sync script — there's no scheduled job for it, on purpose.
+- CDC path: only `ops.orders` has replication set up (`order_items`/`payments` deferred, see [docs/decisions.md](docs/decisions.md)) — deliberately, per the spec's own permission to start narrow, not an oversight.
+- Two CDC scenarios are implemented and reasoned through but not isolated by a dedicated forced test: multiple updates to the same order landing in a single Silver microbatch, and a downstream export failing after a Delta commit but before the watermark advances. See [docs/test-matrix.md](docs/test-matrix.md) rows 3 and 12.
+- Multi-broker Kafka under live CDC load was attempted, not just left aside: the real 3-node quorum was formed and the chaos suite run against it. 3 of 5 tests passed, then a broker restarted on its own with an empty metadata log about 5 minutes in — most likely memory pressure from running 3 Kafka JVMs plus the rest of the stack on a fixed 8.3GB/10-CPU allocation. This also surfaced that `cdc.ops.orders` is replication-factor 1 regardless of broker count, so the 3-broker profile's resilience never actually covered that topic. Reported as a real finding, not retried into a false pass — see [benchmarks/README.md](benchmarks/README.md). The single-broker default was restored and re-verified clean afterward.
+- Sustained high-volume CDC throughput wasn't benchmarked, only the measured 50/200-order runs above.
 
 ## Production Readiness Roadmap
 

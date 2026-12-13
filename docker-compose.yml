@@ -1,3 +1,9 @@
+# Default stack is single-broker Kafka (resource-aware default per
+# docs/implementation-plan.md) -- the original 3-broker KRaft setup still exists,
+# unchanged, as an opt-in override: `docker compose -f docker-compose.yml -f
+# docker-compose.multi-broker.yml up -d`. Single-broker mode cannot demonstrate
+# broker-loss resilience; that claim only holds under the multi-broker override
+# (see README).
 x-airflow-common: &airflow-common
   build:
     context: .
@@ -17,6 +23,8 @@ x-airflow-common: &airflow-common
     POSTGRES_PASSWORD: pipeline
     BRONZE_PATH: /data/bronze
     BRONZE_FULFILLMENT_PATH: /data/bronze_fulfillment
+    BRONZE_CDC_PATH: /data/bronze_cdc
+    SILVER_ORDERS_CURRENT_PATH: /data/silver_orders_current
     # Airflow "env var connection" convention (AIRFLOW_CONN_<CONN_ID>, URI-encoded),
     # registers postgres_default without a UI/CLI step. Same credentials as the
     # POSTGRES_* vars above -- used by export_to_bigquery.py's PostgresToGCSOperator.
@@ -45,6 +53,8 @@ x-airflow-common: &airflow-common
     - ./great_expectations:/opt/airflow/great_expectations
     - ./bronze:/data/bronze:ro
     - ./bronze_fulfillment:/data/bronze_fulfillment:ro
+    - ./bronze_cdc:/data/bronze_cdc:ro
+    - ./silver_orders_current:/data/silver_orders_current:ro
     # Mounts the whole (gitignored) directory rather than a single file, so `docker
     # compose up` doesn't fail before the key file exists -- export_to_bigquery.py DAG
     # runs will simply fail with a clear "no such file" until the key is placed here.
@@ -54,16 +64,16 @@ x-airflow-common: &airflow-common
       condition: service_healthy
 
 services:
-  # 3-broker KRaft cluster, each node acting as both broker and controller. Kept the
-  # first node's service/container name as "kafka" (not "kafka-1") specifically so every
-  # other service's existing KAFKA_BOOTSTRAP_INTERNAL=kafka:9092 keeps working unchanged
-  # -- Kafka clients discover the other two brokers dynamically from whichever broker
-  # they bootstrap against, so nothing downstream needs to know kafka-2/kafka-3 exist.
+  # Single-node KRaft broker+controller by default (resource-aware default -- see
+  # docker-compose.multi-broker.yml for the original 3-broker quorum, unchanged,
+  # as an opt-in override). Kept the service/container name as "kafka" either way,
+  # so every other service's KAFKA_BOOTSTRAP_INTERNAL=kafka:9092 works unchanged
+  # regardless of which mode is active.
   kafka:
     image: apache/kafka:3.8.0
     container_name: kafka
     ports:
-      - "29092:29092"        # Port for host tools (producer on your laptop)
+      - "127.0.0.1:29092:29092"        # Port for host tools (producer on your laptop)
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -72,73 +82,27 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-      # All 3 nodes vote in the same KRaft controller quorum -- identical value on all
-      # 3 broker services, each just knows its own node ID via KAFKA_NODE_ID above.
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
-      # 3 brokers means real replication is possible now -- topics created after this
-      # (including auto-created ones) default to RF 3, min ISR 2 is the standard
-      # "tolerate one broker down without blocking writes" setting for RF 3.
-      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
-      KAFKA_MIN_INSYNC_REPLICAS: 2
-
-  kafka-2:
-    image: apache/kafka:3.8.0
-    container_name: kafka-2
-    ports:
-      - "29093:29093"
-    environment:
-      KAFKA_NODE_ID: 2
-      KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:29093
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
-      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
-      KAFKA_MIN_INSYNC_REPLICAS: 2
-
-  kafka-3:
-    image: apache/kafka:3.8.0
-    container_name: kafka-3
-    ports:
-      - "29094:29094"
-    environment:
-      KAFKA_NODE_ID: 3
-      KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29094
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:29094
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
-      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
-      KAFKA_MIN_INSYNC_REPLICAS: 2
+      # Single voter (itself only) by default -- docker-compose.multi-broker.yml
+      # overrides this one key to the real 3-node quorum string.
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # RF 1 / min ISR 1: correct (not aspirational) for a single-broker topology --
+      # a replication factor the cluster can't actually satisfy would block every
+      # produce call, not demonstrate anything. docker-compose.multi-broker.yml
+      # overrides these back to RF 3 / min ISR 2.
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_MIN_INSYNC_REPLICAS: 1
 
   schema-registry:
     image: confluentinc/cp-schema-registry:7.7.1
     container_name: schema-registry
-    # All 3 brokers, not just "kafka" -- with a 3-node KRaft quorum, "kafka" alone can't
-    # actually serve requests until enough of the quorum (2 of 3) is up, so waiting on
-    # just its container process is a weaker guarantee here than it was single-node.
     depends_on:
       kafka:
         condition: service_started
-      kafka-2:
-        condition: service_started
-      kafka-3:
-        condition: service_started
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
@@ -161,7 +125,7 @@ services:
       # Host port 5433 (not the default 5432) to avoid colliding with any other local
       # Postgres instance. Container-to-container traffic (Airflow, etc.) is unaffected —
       # it uses the service name/internal port (postgres:5432), not this host mapping.
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       # SQL files in sql/init/ auto-run on first container startup
       - ./sql/init:/docker-entrypoint-initdb.d
@@ -172,6 +136,107 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    # wal_level=logical is a postmaster GUC -- it has to be set at server start, not via
+    # a SQL statement in sql/init/ (which runs after the server is already up). Required
+    # for Debezium's PostgreSQL connector (see sql/init/03_cdc_setup.sql, connectors/).
+    # max_wal_senders/max_replication_slots at 4 is generous for this single demo
+    # connector + slot; just avoids hitting the (low) Postgres defaults.
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_replication_slots=4
+
+  # Kafka Connect distributed worker, bundling the Debezium PostgreSQL connector --
+  # the official `debezium/connect` image ships the connector preinstalled, no
+  # separate plugin-install step. Internal Connect topics (config/offset/status) are
+  # created by Connect itself on first start; *_REPLICATION_FACTOR=1 matches this
+  # compose file's single-broker default (RF 3 under docker-compose.multi-broker.yml,
+  # overridden there same as the broker's own RF).
+  debezium-connect:
+    image: debezium/connect:3.0.0.Final
+    container_name: debezium-connect
+    depends_on:
+      kafka:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: debezium-connect
+      CONFIG_STORAGE_TOPIC: debezium_connect_configs
+      OFFSET_STORAGE_TOPIC: debezium_connect_offsets
+      STATUS_STORAGE_TOPIC: debezium_connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+    restart: on-failure
+
+  # New CDC Bronze job (streaming/stream_cdc_bronze.py) -- separate image, separate
+  # Spark version (4.1.0, see streaming/Dockerfile.cdc), separate checkpoints/Delta
+  # paths from the existing `spark` service below. Does not touch or depend on the old
+  # pipeline's Avro/Parquet path at all.
+  spark-cdc:
+    build:
+      context: .
+      dockerfile: streaming/Dockerfile.cdc
+    container_name: spark-cdc
+    depends_on:
+      kafka:
+        condition: service_started
+      debezium-connect:
+        condition: service_started
+    environment:
+      KAFKA_BOOTSTRAP_INTERNAL: kafka:9092
+      KAFKA_TOPIC_CDC_ORDERS: cdc.ops.orders
+      BRONZE_CDC_PATH: /data/bronze_cdc
+      BRONZE_CDC_QUARANTINE_PATH: /data/bronze_cdc_quarantine
+      CHECKPOINT_ROOT: /data/checkpoints
+    volumes:
+      - ./streaming:/opt/spark-app
+      - ./bronze_cdc:/data/bronze_cdc
+      - ./bronze_cdc_quarantine:/data/bronze_cdc_quarantine
+      - ./checkpoints:/data/checkpoints
+      - ./ivy2-cache-cdc:/data/ivy2
+    restart: unless-stopped
+    command: >
+      /opt/spark/bin/spark-submit
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.0,io.delta:delta-spark_4.1_2.13:4.1.0
+      --conf spark.jars.ivy=/data/ivy2
+      /opt/spark-app/stream_cdc_bronze.py
+
+  # New CDC Silver job (streaming/stream_cdc_silver.py) -- same image as spark-cdc
+  # (both .py files are baked into streaming/Dockerfile.cdc), separate container,
+  # separate checkpoint. Reads Bronze as a Delta stream source, never touches Kafka.
+  spark-cdc-silver:
+    build:
+      context: .
+      dockerfile: streaming/Dockerfile.cdc
+    container_name: spark-cdc-silver
+    depends_on:
+      spark-cdc:
+        condition: service_started
+    environment:
+      BRONZE_CDC_PATH: /data/bronze_cdc
+      SILVER_ORDERS_CURRENT_PATH: /data/silver_orders_current
+      CHECKPOINT_ROOT: /data/checkpoints
+    volumes:
+      - ./streaming:/opt/spark-app
+      - ./bronze_cdc:/data/bronze_cdc:ro
+      - ./silver_orders_current:/data/silver_orders_current
+      - ./checkpoints:/data/checkpoints
+      - ./ivy2-cache-cdc:/data/ivy2
+    restart: unless-stopped
+    command: >
+      /opt/spark/bin/spark-submit
+      --packages io.delta:delta-spark_4.1_2.13:4.1.0
+      --conf spark.jars.ivy=/data/ivy2
+      /opt/spark-app/stream_cdc_silver.py
 
   spark:
     build:
@@ -180,10 +245,6 @@ services:
     container_name: spark
     depends_on:
       kafka:
-        condition: service_started
-      kafka-2:
-        condition: service_started
-      kafka-3:
         condition: service_started
       postgres:
         condition: service_healthy
@@ -243,7 +304,7 @@ services:
     container_name: airflow-webserver
     command: webserver
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       airflow-init:
         condition: service_completed_successfully
@@ -291,10 +352,6 @@ services:
     depends_on:
       kafka:
         condition: service_started
-      kafka-2:
-        condition: service_started
-      kafka-3:
-        condition: service_started
       schema-registry:
         condition: service_started
 
@@ -304,13 +361,9 @@ services:
     depends_on:
       kafka:
         condition: service_started
-      kafka-2:
-        condition: service_started
-      kafka-3:
-        condition: service_started
     command: ["--kafka.server=kafka:9092"]
     ports:
-      - "9308:9308"
+      - "127.0.0.1:9308:9308"
     # `depends_on: service_started` only waits for kafka's container process to
     # start, not for its broker listener to actually accept connections (which
     # takes a few more seconds) -- kafka has no healthcheck to depend on instead
@@ -338,15 +391,43 @@ services:
     depends_on:
       kafka:
         condition: service_started
-      kafka-2:
-        condition: service_started
-      kafka-3:
-        condition: service_started
     environment:
       KAFKA_BOOTSTRAP_INTERNAL: kafka:9092
       KAFKA_TOPIC_ORDERS: orders
     volumes:
       - ./checkpoints:/data/checkpoints:ro
+    restart: on-failure
+
+  # Polls Debezium Connect's REST status plus real row counts off the Bronze/Silver
+  # Delta tables and marts.pipeline_progress -- no existing exporter covers the CDC path
+  # (see monitoring/cdc_exporter/cdc_exporter.py's module docstring for why).
+  cdc-exporter:
+    build:
+      context: .
+      dockerfile: monitoring/cdc_exporter/Dockerfile
+    container_name: cdc-exporter
+    depends_on:
+      debezium-connect:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      CONNECT_URL: http://debezium-connect:8083
+      CONNECTOR_NAME: orders-connector
+      BRONZE_CDC_PATH: /data/bronze_cdc
+      BRONZE_CDC_QUARANTINE_PATH: /data/bronze_cdc_quarantine
+      SILVER_ORDERS_CURRENT_PATH: /data/silver_orders_current
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: analytics
+      POSTGRES_USER: pipeline
+      POSTGRES_PASSWORD: pipeline
+    ports:
+      - "127.0.0.1:9309:9309"
+    volumes:
+      - ./bronze_cdc:/data/bronze_cdc:ro
+      - ./bronze_cdc_quarantine:/data/bronze_cdc_quarantine:ro
+      - ./silver_orders_current:/data/silver_orders_current:ro
     restart: on-failure
 
   prometheus:
@@ -357,10 +438,12 @@ services:
         condition: service_started
       spark:
         condition: service_started
+      cdc-exporter:
+        condition: service_started
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   grafana:
     image: grafana/grafana:13.0.2
@@ -374,7 +457,7 @@ services:
     volumes:
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
 
 volumes:
   pgdata:

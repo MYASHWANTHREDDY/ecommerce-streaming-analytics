@@ -106,6 +106,17 @@ curl localhost:9309/metrics   # cdc_silver_orders_current_rows, cdc_pipeline_pro
 
 Or watch it in Grafana: `http://localhost:3000` (admin/admin) → **CDC Overview** dashboard (connector status, Bronze/Silver/quarantine row counts, pipeline LSN) alongside the original pipeline's **Pipeline Overview** dashboard.
 
+**CDC in action:**
+
+<!-- PLACEHOLDER: screenshot of the Grafana "CDC Overview" dashboard with live data.
+     Replace this file at docs/cdc-dashboard-screenshot.png. -->
+![CDC Overview dashboard — screenshot pending](docs/cdc-dashboard-screenshot.png)
+
+<!-- PLACEHOLDER: short demo GIF of the CDC pipeline in action (a Postgres UPDATE/DELETE
+     on ops.orders showing up in the CDC Overview dashboard within ~15s), same style as
+     the dashboard-demo.gif above. Replace this file at docs/cdc-demo.gif. -->
+![CDC pipeline demo — recording pending](docs/cdc-demo.gif)
+
 ## Why these tools
 
 - **Kafka in KRaft mode** as the ingestion buffer — decouples the producer's pace from whatever's consuming it, gives durable replay, and makes a dead-letter pattern natural (bad records get their own topic instead of being dropped). `make up` runs a single broker by default (RF 1) to keep the laptop resource footprint down now that the stack also runs Debezium/CDC services alongside it; `docker compose -f docker-compose.yml -f docker-compose.multi-broker.yml up -d` restores the original 3-broker cluster (RF 3 / min ISR 2), which tolerates a broker dying without losing data or blocking writes — tested by actually killing a broker mid-stream and watching writes keep going through. The single-broker default cannot and does not claim that resilience property; only the multi-broker profile does.

@@ -108,9 +108,7 @@ Or watch it in Grafana: `http://localhost:3000` (admin/admin) → **CDC Overview
 
 **CDC in action:**
 
-<!-- PLACEHOLDER: screenshot of the Grafana "CDC Overview" dashboard with live data.
-     Replace this file at docs/cdc-dashboard-screenshot.png. -->
-![CDC Overview dashboard — screenshot pending](docs/cdc-dashboard-screenshot.png)
+![CDC Overview dashboard](docs/cdc-dashboard-screenshot.png)
 
 <!-- PLACEHOLDER: short demo GIF of the CDC pipeline in action (a Postgres UPDATE/DELETE
      on ops.orders showing up in the CDC Overview dashboard within ~15s), same style as

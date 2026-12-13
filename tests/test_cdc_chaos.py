@@ -18,6 +18,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SILVER_PATH = REPO_ROOT / "silver_orders_current"
 BRONZE_PATH = REPO_ROOT / "bronze_cdc"
+BRONZE_QUARANTINE_PATH = REPO_ROOT / "bronze_cdc_quarantine"
 sys.path.insert(0, str(REPO_ROOT / "workload"))
 
 from order_workload import apply_plan, generate_plan  # noqa: E402
@@ -265,6 +266,83 @@ def test_cdc_stale_update_after_delete_rejected_no_resurrection():
         assert int(row_after["source_lsn"]) == committed_lsn, "Silver's committed LSN moved backward from a stale event"
     finally:
         _cleanup_orders([order_id])
+
+
+def test_cdc_malformed_envelope_quarantined_healthy_events_continue():
+    """Spec Phase 5 table: "Invalid schema -> quarantine, healthy events continue per
+    policy". `cdc_bronze_quarantine_rows` has stayed at 0 for this entire project
+    because nothing has ever actually sent Bronze a malformed envelope -- this test
+    hand-crafts one (invalid JSON) directly on cdc.ops.orders, confirms it lands in
+    bronze_cdc_quarantine with the expected reason, and that a real, healthy insert
+    for a different order sent right after still processes normally (the malformed
+    record doesn't wedge or crash the Bronze stream).
+    """
+    _require_running("kafka", "postgres", "debezium-connect", "spark-cdc", "spark-cdc-silver")
+
+    from confluent_kafka import Producer
+
+    bad_order_id = 900401
+    healthy_order_id = 900402
+    baseline_lsn = _max_committed_lsn()
+
+    producer = Producer({"bootstrap.servers": os.environ.get("KAFKA_BOOTSTRAP_EXTERNAL", "localhost:29092")})
+    delivered = []
+    producer.produce(
+        "cdc.ops.orders",
+        key=json.dumps({"order_id": bad_order_id}, separators=(",", ":")).encode("utf-8"),
+        value=b"{not valid json at all {{{",
+        callback=lambda err, msg: delivered.append(err),
+    )
+    producer.flush(10)
+    assert delivered and delivered[0] is None, f"failed to produce the malformed probe message: {delivered}"
+
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO ops.orders (order_id, customer_id, order_status, currency, total_amount) "
+                "VALUES (%s, %s, 'created', 'USD', %s)",
+                (healthy_order_id, 4242, "29.99"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        quarantine_con = duckdb.connect()
+        quarantine_con.execute("INSTALL delta")
+        quarantine_con.execute("LOAD delta")
+        deadline = time.monotonic() + 60
+        quarantine_rows = []
+        while time.monotonic() < deadline:
+            quarantine_rows = quarantine_con.execute(
+                f"SELECT reason, json_key_str, json_value_str FROM delta_scan('{BRONZE_QUARANTINE_PATH.as_posix()}') "
+                "WHERE json_key_str = ?",
+                [json.dumps({"order_id": bad_order_id}, separators=(",", ":"))],
+            ).fetchall()
+            if quarantine_rows:
+                break
+            time.sleep(5)
+        assert quarantine_rows, "malformed envelope never reached bronze_cdc_quarantine"
+        assert quarantine_rows[0][0] == "unparseable_envelope"
+        assert quarantine_rows[0][2] == "{not valid json at all {{{"
+
+        # The malformed record must not have blocked the healthy stream behind it.
+        silver = _wait_for_silver_to_reflect({healthy_order_id}, after_lsn=baseline_lsn, timeout=60)
+        assert healthy_order_id in silver, "a malformed envelope appears to have stalled Bronze/Silver for real events"
+        assert silver[healthy_order_id]["order_status"] == "created"
+
+        # And the malformed key must NOT have landed in Bronze proper.
+        bronze_con = duckdb.connect()
+        bronze_con.execute("INSTALL delta")
+        bronze_con.execute("LOAD delta")
+        leaked = bronze_con.execute(
+            f"SELECT count(*) FROM delta_scan('{BRONZE_PATH.as_posix()}') WHERE entity_key = ?",
+            [str(bad_order_id)],
+        ).fetchone()[0]
+        assert leaked == 0, "malformed envelope leaked into Bronze proper instead of being quarantined"
+    finally:
+        _cleanup_orders([healthy_order_id])
 
 
 def test_cdc_spark_restart_recovers_without_losing_committed_state():

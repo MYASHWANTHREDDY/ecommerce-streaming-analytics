@@ -154,7 +154,7 @@ Or watch it in Grafana: `http://localhost:3000` (admin/admin) → **CDC Overview
 
 - Docker Desktop
 - Python 3.10+
-- ~4GB RAM free for the Spark container
+- At least 8GB allocated to Docker Desktop — the stack now runs two Spark jobs plus Debezium Connect alongside everything else; this was tested against an 8.3GB/10-CPU allocation (see [Limitations](#limitations) for what that allocation couldn't sustain under the opt-in multi-broker profile)
 
 ### Setup
 

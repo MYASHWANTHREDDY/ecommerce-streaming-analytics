@@ -33,4 +33,4 @@ The dataset has these columns:
 - `Order Date` — order placed date
 - `Ship Date` — shipment date
 
-The producer will convert these rows into JSON events with fresh timestamps and intentionally corrupt ~2% of events to test data quality.
+The producer will convert these rows into Avro-encoded events with fresh timestamps and intentionally corrupt ~2% of events to test data quality.

@@ -86,22 +86,42 @@ profile, Postgres CDC, Bronze), Phase 3 (Silver, incremental dbt mart), and most
 Phase 4 (Kafka partitioning, CDC metrics, bounded retries) are verified with real
 evidence — see `docs/resume-evidence.md` for the full ledger.
 
+Closed since the first pass (see `docs/resume-evidence.md` items 17-22 and
+`docs/test-matrix.md` for the full scenario-by-scenario table):
+
+- **Phase 5's full 14-scenario test matrix** (the spec's §7 table has 14 rows, not 13
+  as originally estimated before the actual spec text was re-read) is now a dedicated
+  artifact, `docs/test-matrix.md` — 11/14 verified, 1 not applicable to this mart's
+  design (documented why), 2 implemented but not isolated by a dedicated forced test.
+- **Forced out-of-order replay** — `tests/test_cdc_chaos.py::test_cdc_stale_update_after_delete_rejected_no_resurrection`
+  hand-crafts a raw Kafka message with a stale `source_lsn` and confirms Silver rejects it.
+- **Quarantine path** — never actually exercised before now;
+  `test_cdc_malformed_envelope_quarantined_healthy_events_continue` proves a malformed
+  envelope is quarantined and doesn't block the healthy stream behind it.
+- **Initial snapshot** — verified for real against 251 pre-existing rows (also found
+  and fixed a real runbook bug: re-registering a connector under the same name does
+  **not** force a resnapshot, see `docs/runbook.md`).
+- **Connector restart** (Debezium, not just Spark) — `test_cdc_connector_restart_resumes_without_data_loss`.
+- **CDC Grafana panel** — `monitoring/grafana/provisioning/dashboards/cdc_overview.json`,
+  verified against live Prometheus data.
+- **A real test-rerun bug**, found building the above — `_wait_for_silver_to_reflect`
+  checked only key presence, so rerunning the chaos suite against an already-running
+  (not freshly wiped) stack could match a previous run's stale leftover row. Fixed with
+  an LSN-based freshness floor; the whole suite now passes on repeated reruns.
+
 What remains genuinely open, not glossed over:
 
-- **Phase 5's full 13-scenario test matrix and §8 benchmark protocol** weren't run as a
-  literal scripted checklist against every named scenario — `tests/test_cdc_chaos.py`
-  covers the two highest-value ones (full reconciliation, restart-recovery) as automated
-  tests, and `benchmarks/README.md` covers real latency/throughput/recovery-time
-  measurements, but a scenario-by-scenario pass/fail/skip table against the spec's exact
-  13 rows was not produced as a separate artifact.
-- **Forced out-of-order replay** (deliberately re-injecting a stale, already-applied
-  event in a later microbatch) — the LSN-guard's correctness is verified by code review
-  and by real cross-batch sequences that happened to arrive in order, not by a test that
-  bypasses Debezium to inject genuine disorder.
-- **`order_items`/`payments`** CDC coverage — deferred per spec §3's explicit permission
-  to start narrow; `orders`-only correctness is what's demonstrated.
+- **`order_items`/`payments`** CDC coverage — deliberately deferred per spec §3's
+  explicit permission to start narrow; `orders`-only correctness is what's demonstrated.
+  This is the one item left *deferred by choice*, not left incomplete.
 - **Multi-broker Kafka under live CDC load** — the 3-broker profile boots correctly
   (verified) but wasn't exercised with the CDC path's benchmark or chaos tests, only the
-  single-broker default was.
-- **No Grafana panel** for the new CDC Prometheus metrics — scraped and queryable, not
-  visualized in a dashboard.
+  single-broker default was. Not attempted without approval: forming the 3-broker KRaft
+  quorum requires wiping Kafka's existing single-node data volume
+  (the single-node cluster metadata can't be upgraded to a 3-node quorum in place), and
+  the spec's resource-aware execution contract says to "avoid destructive volume
+  deletion unless explicitly approved."
+- **Same-microbatch dedup** (spec row 3) and **export-commit-then-failure** (spec row
+  12) — both implemented and reasoned through, neither isolated with a dedicated forced
+  test. See `docs/test-matrix.md` rows 3 and 12, and `docs/resume-evidence.md`'s "Known
+  limitations."

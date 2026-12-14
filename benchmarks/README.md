@@ -37,6 +37,38 @@ python benchmarks/cdc_benchmark.py --num-orders 200 --start-order-id 5001000
 **Zero missing records in either run** (50/50 and 200/200 landed in Silver within the
 timeout).
 
+## Re-measured after a correctness audit (2026-12-13, same machine)
+
+The numbers above predate a correctness audit (`docs/resume-evidence.md` items 25-34)
+that changed the mart's watermark, Bronze's `failOnDataLoss` setting, Silver's dedup
+key, added business-payload validation + a quarantine write + typed-column computation
+to every Silver microbatch, and added a business-validity filter to the mart. Per the
+audit's own rule ("do not reuse old benchmark results as proof for a changed
+implementation"), the end-to-end latency/throughput and both restart-recovery numbers
+were re-measured against the actual post-audit pipeline, not assumed unchanged:
+
+| Run | Orders | Insert throughput (Postgres side) | P50 latency | P95 latency | Min | Max |
+|---|---|---|---|---|---|---|
+| 1 | 50 | 1252.0 orders/sec | 14.12s | 14.14s | 14.11s | 14.14s |
+| 2 | 200 | 1383.6 orders/sec | 13.99s | 14.06s | 13.93s | 14.07s |
+
+Zero missing records in either run (50/50, 200/200). Within noise of the pre-audit
+numbers — the new validation/typed-column/quarantine logic in `_merge_batch` adds
+column-level transformations on an already-small microbatch, not an expensive join or
+extra round trip, so no measurable latency regression from the correctness fixes.
+
+**Restart recovery, split into the two categories the audit asked to distinguish**
+(both via `docker compose kill <service>` + `up -d` + one new insert, polling for it
+to land):
+- **Bronze-only recovery** (`spark-cdc` killed and restarted, Silver untouched):
+  **10.6 seconds** from kill to the new row visible in `bronze_cdc`.
+- **Full Silver recovery** (`spark-cdc-silver` killed and restarted, Bronze untouched):
+  **10.9 seconds** from kill to the new row visible in `silver_orders_current`.
+
+Both are in the same ~10-15 second band as steady-state end-to-end latency, consistent
+with "resume from checkpoint, catch up on the next trigger" rather than a slow
+cold-start, for either job independently.
+
 **Latency is dominated by microbatch trigger intervals, not data volume** — 200 orders
 had *lower* P50/P95 than 50 orders, and both cluster tightly in a ~14-15 second band
 regardless of order count. `stream_cdc_silver.py` runs on a 10-second
@@ -88,9 +120,12 @@ within the next trigger," not a slow cold-start. Reproduced as an automated test
   (Spark does not retry that exception; `spark-cdc` crash-looped until manually
   restarted). The 3-broker profile's advertised resilience does not automatically
   extend to every topic on it — the topic's own replication factor has to actually use
-  the extra brokers. Not fixed here (would mean changing a setting the single-broker
-  default also uses, and single-broker correctly wants RF=1); logged as a real
-  trade-off to revisit if the multi-broker profile is ever made the default.
+  the extra brokers. **Fixed in a later correctness audit** (`docs/resume-evidence.md`
+  item 34): `connectors/orders-connector.multi-broker.json` is a separate connector file
+  requesting RF 3 / min ISR 2, registered instead of the default file when running the
+  multi-broker profile — the single-broker default file is untouched, still correctly
+  RF 1. Verified by inspection and `tests/test_connector_replication_profiles.py`, not
+  by re-attempting the live 3-broker run (same resource constraint as above).
 - **Recovery**: the single-broker profile was restored cleanly afterward (`make down`,
   clear `checkpoints/`/`bronze_cdc/`/`bronze_cdc_quarantine/`/`silver_orders_current/`
   together per `docs/runbook.md`'s checkpoint-reset rule, `make up`, re-register the

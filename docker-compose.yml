@@ -224,11 +224,13 @@ services:
     environment:
       BRONZE_CDC_PATH: /data/bronze_cdc
       SILVER_ORDERS_CURRENT_PATH: /data/silver_orders_current
+      SILVER_CDC_QUARANTINE_PATH: /data/silver_cdc_quarantine
       CHECKPOINT_ROOT: /data/checkpoints
     volumes:
       - ./streaming:/opt/spark-app
       - ./bronze_cdc:/data/bronze_cdc:ro
       - ./silver_orders_current:/data/silver_orders_current
+      - ./silver_cdc_quarantine:/data/silver_cdc_quarantine
       - ./checkpoints:/data/checkpoints
       - ./ivy2-cache-cdc:/data/ivy2
     restart: unless-stopped
@@ -417,6 +419,7 @@ services:
       BRONZE_CDC_PATH: /data/bronze_cdc
       BRONZE_CDC_QUARANTINE_PATH: /data/bronze_cdc_quarantine
       SILVER_ORDERS_CURRENT_PATH: /data/silver_orders_current
+      SILVER_CDC_QUARANTINE_PATH: /data/silver_cdc_quarantine
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: analytics
@@ -428,6 +431,7 @@ services:
       - ./bronze_cdc:/data/bronze_cdc:ro
       - ./bronze_cdc_quarantine:/data/bronze_cdc_quarantine:ro
       - ./silver_orders_current:/data/silver_orders_current:ro
+      - ./silver_cdc_quarantine:/data/silver_cdc_quarantine:ro
     restart: on-failure
 
   prometheus:

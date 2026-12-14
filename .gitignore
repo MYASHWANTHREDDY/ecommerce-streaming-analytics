@@ -9,6 +9,7 @@ bronze_fulfillment/
 bronze_cdc/
 bronze_cdc_quarantine/
 silver_orders_current/
+silver_cdc_quarantine/
 checkpoints/
 ivy2-cache/
 ivy2-cache-cdc/

@@ -79,7 +79,15 @@ def main():
         .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
         .option("subscribe", TOPIC_CDC_ORDERS)
         .option("startingOffsets", "earliest")
-        .option("failOnDataLoss", "false")
+        # Fail fast, not Spark's "false" override some other pipelines in this repo
+        # use: CDC correctness depends on never silently losing a change event. With
+        # "false", a checkpoint pointing at offsets Kafka no longer has (e.g. the
+        # topic was deleted and recreated without clearing this job's checkpoint --
+        # see docs/runbook.md's "Never reset Kafka offsets..." section) only logs a
+        # WARN and silently skips the gap -- a real change event gone, permanently,
+        # with no error anywhere. "true" (Spark's own default; set explicitly here
+        # for clarity) turns that into a loud query failure instead.
+        .option("failOnDataLoss", "true")
         .load()
     )
 
@@ -191,7 +199,26 @@ def main():
         .start()
     )
 
-    spark.streams.awaitAnyTermination()
+    try:
+        spark.streams.awaitAnyTermination()
+    except Exception as exc:
+        message = str(exc)
+        if "failOnDataLoss" in message or "data may have been lost" in message:
+            print(
+                "FATAL: Kafka reported missing offsets for a checkpointed partition "
+                f"of '{TOPIC_CDC_ORDERS}' -- stream_cdc_bronze stopped instead of "
+                "silently skipping the gap (failOnDataLoss=true). This almost always "
+                "means the topic was deleted/recreated (or its retention expired) "
+                "while this job's checkpoint still pointed at the old offsets. See "
+                "docs/runbook.md's 'Never reset Kafka offsets or recreate a topic "
+                "without clearing the matching checkpoint' section for the safe "
+                "recovery procedure (clearing bronze_cdc/, bronze_cdc_quarantine/, "
+                "silver_orders_current/, and checkpoints/ together, then "
+                "re-registering the connector for a fresh snapshot) before "
+                "restarting this job. Original error follows.\n"
+                f"{message}"
+            )
+        raise
 
 
 if __name__ == "__main__":

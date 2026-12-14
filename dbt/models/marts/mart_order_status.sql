@@ -1,14 +1,45 @@
 -- Incremental mart over the CDC event history (not silver_orders_current): grain is
--- (event_date, order_status), one row per "N orders reached status X on date Y".
+-- (event_date, order_status), one row per "N *change events* resulted in status X
+-- on date Y". This is a count of raw events, not distinct orders and not genuine
+-- status transitions:
+--   * a no-op UPDATE (same order_status re-written) still produces a real Postgres
+--     WAL record and a real Debezium change event, and is counted here -- there is
+--     no "did the value actually change" dedup, because that would require
+--     comparing against the order's *previous* state, which a pure per-event grain
+--     deliberately avoids (see docs/decisions.md on why this grain, not a
+--     current-state-per-day grain, is what's tractable to recompute incrementally).
+--   * the initial Debezium snapshot (op='r') contributes exactly one event per
+--     pre-existing row, at the snapshot's timestamp -- not a duplicate of that
+--     order's later live changes, since the snapshot only ever runs once per row.
+--   * a delete followed by a reinsertion of the same order_id produces two
+--     separate, independently-bucketed events ('created'-equivalent and
+--     'deleted') -- correct under event-counting semantics, since both are real,
+--     distinct events.
+--   * an exact duplicate Kafka message at an *already-processed* offset is
+--     correctly excluded by the per-partition offset watermark below (it isn't
+--     a new offset, so it never becomes a "new event"). A genuine duplicate
+--     *redelivery* at a brand-new offset (a true at-least-once producer retry, not
+--     a consumer replay) is NOT de-duplicated -- there is no event-level idempotency
+--     key here to dedupe on, and adding one is out of scope for this audit. Recorded
+--     as a known limitation in docs/decisions.md, not silently assumed away.
+--   * incremental recompute must produce the same result as a full --full-refresh
+--     rebuild for the same Bronze contents -- see tests/test_mart_watermark.py and
+--     the live comparison in docs/test-matrix.md.
 -- Each Debezium change event is immutable once written -- its own event_date and
 -- resulting order_status never change after the fact -- so this mart's incremental
 -- recompute never needs to migrate a row from an old bucket to a new one the way a
--- "current state as of each day" mart would. See docs/decisions.md for why this grain
--- was chosen specifically to make correct incremental recomputation tractable without
--- the full order-history table this project doesn't have yet (silver_order_events).
+-- "current state as of each day" mart would.
 --
 -- Tombstones (op='t') carry no new information (see streaming/stream_cdc_silver.py's
--- module docstring) and are excluded, same as Silver does.
+-- module docstring) and are excluded, same as Silver does. Events whose resulting
+-- order_status is not a real, valid business value are also excluded (see the
+-- `events` CTE below) -- this mart reads bronze_cdc directly, which only validates
+-- envelope *structure*, not business content, so it does not benefit from Silver's
+-- business-payload validation (streaming/stream_cdc_silver.py) at all. A real
+-- malformed record (order_status="POISONED_BY_STALE_REPLAY", from this project's own
+-- stale-replay test probe) was found materialized in this mart as a permanent,
+-- un-cleanable bucket before this filter existed -- it only validated envelope
+-- structure, not business content.
 {{
   config(
     materialized='incremental',
@@ -16,23 +47,48 @@
     incremental_strategy='delete+insert',
     post_hook=[
       "DELETE FROM analytics_db.marts.pipeline_progress WHERE job_name = 'mart_order_status'",
-      "INSERT INTO analytics_db.marts.pipeline_progress (job_name, last_committed_lsn, run_id, updated_at) SELECT 'mart_order_status', COALESCE(MAX(last_processed_lsn), 0), '{{ invocation_id }}', now() FROM {{ this }}"
+      "INSERT INTO analytics_db.marts.pipeline_progress (job_name, last_committed_lsn, run_id, updated_at) SELECT 'mart_order_status', COALESCE(MAX(last_processed_lsn), 0), '{{ invocation_id }}', now() FROM {{ this }}",
+      "DELETE FROM analytics_db.marts.mart_order_status_partition_progress WHERE job_name = 'mart_order_status'",
+      "INSERT INTO analytics_db.marts.mart_order_status_partition_progress (job_name, kafka_partition, last_processed_offset, updated_at) SELECT 'mart_order_status', kafka_partition, max(kafka_offset), now() FROM {{ source('cdc', 'bronze_cdc') }} GROUP BY kafka_partition"
     ]
   )
 }}
 
-with events as (
+-- Incremental cursor: per-(job, kafka_partition) max offset in
+-- marts.mart_order_status_partition_progress, NOT a single global max(source_lsn).
+-- Kafka only orders records *within* a partition; cdc.ops.orders has 3. A lower-LSN
+-- event in one partition can become durably visible in Bronze strictly after a
+-- higher-LSN event in a different partition (independent per-partition produce/fetch
+-- timing -- no cross-partition ordering guarantee anywhere in the stack). A single
+-- "max LSN ever seen" watermark would then silently and permanently skip that
+-- lower-LSN event on the next incremental run -- real, not hypothetical, under
+-- concurrent writes across multiple orders. Per-partition *offset* progress is
+-- lossless because within one partition, Kafka offsets are a true, gapless,
+-- strictly-increasing sequence with no analogous cross-partition race. See
+-- docs/decisions.md and tests/test_mart_watermark.py.
+
+with raw_events as (
     select
         entity_key,
         op,
         source_lsn,
+        kafka_partition,
+        kafka_offset,
         -- Deliberately not to_timestamp(...)::date: that cast resolves through
         -- DuckDB's *session* TimeZone setting, so the same source_ts_ms bucketed
         -- into a different calendar date depending on where the query ran (verified:
         -- host duckdb under America/Chicago vs. the dbt container disagreed on the
         -- date for ~40 real rows near a UTC day boundary). Pure epoch-day arithmetic
         -- is timezone-independent and always resolves to the UTC calendar date.
-        date '1970-01-01' + cast(source_ts_ms / 86400000 as integer) as event_date,
+        --
+        -- Must floor, not CAST(... / 86400000 AS INTEGER) directly: DuckDB's `/` on
+        -- two integers is true (floating-point) division, and CAST-to-INTEGER on a
+        -- float *rounds to nearest*, not truncates. That silently shifted every event
+        -- from 12:00:00.000 UTC onward (half of every day) into the next calendar
+        -- date -- verified directly: CAST(epoch_ms('2026-01-01 18:30:00') / 86400000
+        -- AS INTEGER) resolved to 2026-01-02. FLOOR forces truncation toward the
+        -- correct (earlier) day regardless of the fractional part.
+        date '1970-01-01' + cast(floor(source_ts_ms / 86400000.0) as integer) as event_date,
         case
             when op = 'd' then 'deleted'
             else json_extract_string(after_json, '$.order_status')
@@ -41,11 +97,25 @@ with events as (
     where op != 't'
 ),
 
-new_events as (
+-- Excludes events whose resulting order_status is not one of the real, closed set
+-- of business values (see streaming/stream_cdc_silver.py's _ALLOWED_ORDER_STATUSES
+-- -- 'deleted' is this mart's own derived label for op='d', added here to match).
+-- bronze_cdc only validates envelope *structure*; this is the mart's own business-
+-- content guard, since it reads bronze_cdc directly and does not benefit from
+-- Silver's validation.
+events as (
     select *
-    from events
+    from raw_events
+    where order_status in ('created', 'paid', 'shipped', 'cancelled', 'refunded', 'deleted')
+),
+
+new_events as (
+    select e.*
+    from events e
     {% if is_incremental() %}
-    where source_lsn > (select coalesce(max(last_processed_lsn), 0) from {{ this }})
+    left join analytics_db.marts.mart_order_status_partition_progress p
+        on p.job_name = 'mart_order_status' and p.kafka_partition = e.kafka_partition
+    where p.last_processed_offset is null or e.kafka_offset > p.last_processed_offset
     {% endif %}
 ),
 

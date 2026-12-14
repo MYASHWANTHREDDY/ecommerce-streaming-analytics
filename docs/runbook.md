@@ -17,6 +17,39 @@ curl -X POST -H "Content-Type: application/json" \
 curl localhost:8083/connectors/orders-connector/status   # expect "state": "RUNNING" twice
 ```
 
+**Pick the connector file matching your Kafka profile.** `connectors/orders-connector.json`
+(RF 1 / min ISR 1) is for the default single-broker stack. If you're running
+`docker compose -f docker-compose.yml -f docker-compose.multi-broker.yml up -d` (RF 3 /
+min ISR 2 everywhere else), register `connectors/orders-connector.multi-broker.json`
+instead — otherwise Debezium auto-creates `cdc.ops.orders` with RF 1 regardless of how
+many brokers are up, and the "3-broker cluster survives a broker kill" claim does not
+actually hold for this topic (found via a correctness audit: the topic-creation
+replication factor was hardcoded at 1 in the connector config, independent of which
+Kafka profile was active — confirmed by inspection, not live-tested under 3 brokers,
+since running all three brokers alongside the rest of this stack exceeded what was
+practical to verify live in that audit; treat the fix as config-verified, not
+execution-tested under multi-broker, until someone runs it that way). The two files are
+identical except `topic.creation.default.replication.factor` /
+`topic.creation.default.min.insync.replicas`; `topic.creation.default.partitions` (3)
+is independent of broker count and stays the same in both.
+
+**This only affects topics Debezium creates fresh.** Kafka's topic-creation
+replication factor cannot be changed by re-registering the connector against an
+*already-existing* topic — if `cdc.ops.orders` was first created under the
+single-broker profile (RF 1) and you then switch to the multi-broker override, the
+topic stays RF 1 until you explicitly widen it. Do this with Kafka's own
+reassignment tool, not by deleting/recreating the topic (which would need an
+explicit-approval destructive reset and a fresh snapshot, see below):
+
+```bash
+# generate a reassignment plan to RF 3, then execute it
+docker compose exec kafka /opt/kafka/bin/kafka-reassign-partitions.sh \
+  --bootstrap-server localhost:9092 --topics-to-move-json-file /dev/stdin \
+  --broker-list 1,2,3 --generate <<< '{"topics":[{"topic":"cdc.ops.orders"}],"version":1}'
+# then apply the "proposed reassignment configuration" JSON it prints with
+# --execute, and --verify once it completes
+```
+
 The connector registration step is **not** automated by `make up` — Kafka Connect's REST
 API isn't ready the instant the container starts, and registering a connector isn't
 idempotent to call blindly in a startup script (`POST` on an already-registered
@@ -150,3 +183,14 @@ dropped. `cdc_bronze_quarantine_rows` on the exporter should stay at 0 in normal
 operation — a nonzero value means something upstream (Debezium config, a manual Kafka
 produce, etc.) is producing payloads Bronze doesn't recognize, worth investigating
 directly rather than ignoring.
+
+Separately, Silver validates business *content* (order_status/currency/amount/
+timestamps/ordering metadata against the real closed set of valid values, not just
+envelope structure — see `streaming/stream_cdc_silver.py`'s validation step, added in a
+correctness audit after a malformed test record was found reaching
+`marts.mart_order_status`). Failures land in `silver_cdc_quarantine` with an explicit
+`quarantine_reason` column, exposed as `cdc_silver_quarantine_rows` on the exporter.
+This should also stay at 0 in normal operation from real Postgres traffic — a nonzero
+value means a structurally-valid envelope carried business content that doesn't match
+`ops.orders`' real constraints (e.g. an order_status outside `{created, paid, shipped,
+cancelled, refunded}`), worth investigating the same way.

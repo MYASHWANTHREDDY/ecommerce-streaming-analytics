@@ -11,7 +11,7 @@ phase gap analysis and `benchmarks/README.md` for the §8 benchmark protocol sep
 |---|---|---|---|---|
 | 1 | Initial snapshot | source and current sink agree | **verified** | ledger #20 — a real connector reset with 251 pre-existing `ops.orders` rows produced exactly 251 `op: "r"` events, matching a source cut taken immediately before the reset, field-for-field, in both Bronze and Silver (0 missing/extra/mismatched) |
 | 2 | Insert then update | one current row, latest version | **verified** | ledger #4 — real create→update→delete sequence, Silver's MERGE keyed on `order_id` structurally guarantees exactly one current row per order |
-| 3 | Multiple updates same microbatch | deterministic latest state | **implemented, not isolated** | `stream_cdc_silver.py`'s `row_number()`-over-`source_lsn`-desc window collapses same-key changes within a batch; code-reviewed and indirectly exercised by every multi-update reconciliation run, but no test deliberately forces 2+ changes to the same key into one Silver microbatch and inspects Delta's commit history to confirm a single MERGE handled it. See `docs/resume-evidence.md`'s "Known limitations." |
+| 3 | Multiple updates same microbatch | deterministic latest state | **implemented, not isolated** | `stream_cdc_silver.py`'s dedup window orders by `(source_lsn, kafka_offset)`, not `source_lsn` alone — a correctness audit (`docs/resume-evidence.md` item 28) found real same-LSN ties during Debezium's initial snapshot and verified live same-key same-transaction changes get distinct, correctly-ordered LSNs. Still code-reviewed, not isolated with a deliberate same-microbatch forced collision + Delta commit-history inspection. See `docs/resume-evidence.md`'s "Known limitations." |
 | 4 | Delete and Kafka tombstone | target removed/marked, history retained | **verified** | ledger #1, #4 — real delete produced both a `d` record and a tombstone; Silver soft-deletes (`is_deleted=true`), Bronze keeps both rows forever (append-only) |
 | 5 | Replay duplicate offsets | no duplicate business effect | **verified** | Structural: the MERGE's `s.source_lsn > t.source_lsn` guard (strict, not `>=`) rejects a redelivered *equal* LSN exactly the same way it rejects a lower one — same code path proven live by ledger #17. Combined with ledger #6/#18's real restart-and-redeliver test showing no duplicates after a Spark restart replays already-processed Kafka offsets. |
 | 6 | Stale event after deletion | no resurrection | **verified** | ledger #17 — hand-crafted Kafka message with a source_lsn below the committed delete's; Silver unaffected, Bronze still recorded it |
@@ -54,3 +54,12 @@ a genuine, useful negative result — exactly the kind of thing the spec's "repo
 resource-constrained test as skipped or blocked, not passed" rule asks for — not as a
 13th/14th row retrofitted into the table above, since the spec's §7 scenarios are all
 Postgres/Spark-side, not Kafka-broker-count-side.
+
+**Update from a later correctness audit (`docs/resume-evidence.md` item 34):** the
+RF-1-regardless-of-broker-count gap found above is now fixed —
+`connectors/orders-connector.multi-broker.json` requests RF 3 / min ISR 2, documented
+in `docs/runbook.md` alongside the safe (non-destructive) `kafka-reassign-partitions.sh`
+procedure for widening an already-existing RF-1 topic. This fix is verified by
+inspection and `tests/test_connector_replication_profiles.py`, not by actually running
+the 3-broker profile again — the same resource constraint that caused the instability
+above was still the deciding factor not to re-attempt it live in that audit.

@@ -9,15 +9,16 @@ that happens to share the same Kafka cluster and Postgres instance.
 [Postgres: ops.orders] --logical replication (wal_level=logical, publication orders_pub)-->
 [Debezium Postgres connector, Kafka Connect] --JSON envelope (op/before/after/source.lsn)-->
 [Kafka: cdc.ops.orders, 3 partitions, keyed by order_id] -->
-[spark-cdc: stream_cdc_bronze.py] --append-only, partitioned by event_date-->
+[spark-cdc: stream_cdc_bronze.py] --append-only, partitioned by event_date, failOnDataLoss=true-->
     [Delta: bronze_cdc]          (malformed envelopes --> [Delta: bronze_cdc_quarantine])
          |
          v  (reads Bronze's own Delta commits incrementally, not Kafka directly)
-[spark-cdc-silver: stream_cdc_silver.py] --idempotent foreachBatch MERGE, LSN-guarded-->
-    [Delta: silver_orders_current]   (one row per order_id, is_deleted flag, no resurrection)
+[spark-cdc-silver: stream_cdc_silver.py] --business-validated, idempotent foreachBatch MERGE, (source_lsn, kafka_offset)-guarded-->
+    [Delta: silver_orders_current]   (one row per order_id, typed + raw columns, is_deleted flag, no resurrection)
+                                       (invalid business payloads --> [Delta: silver_cdc_quarantine])
 
-[dbt: mart_order_status] --delta_scan() on bronze_cdc, incremental, affected-bucket-only-->
-    [Postgres: marts.mart_order_status] + [Postgres: marts.pipeline_progress]
+[dbt: mart_order_status] --delta_scan() on bronze_cdc, incremental, affected-bucket-only, valid-status-filtered-->
+    [Postgres: marts.mart_order_status] + [Postgres: marts.pipeline_progress] + [Postgres: marts.mart_order_status_partition_progress]
 
 [cdc_exporter.py] --polls Connect REST + delta_scan() + pipeline_progress--> [Prometheus: job "cdc"] --> [Grafana]
 ```
@@ -47,11 +48,18 @@ pipeline. See `docs/decisions.md`.
 
 **Where correctness actually lives:** not in Kafka (which only guarantees ordered
 delivery *within* a partition, hence keying by `order_id`), not in Bronze (append-only,
-makes no correctness claim beyond "I recorded what arrived"), but in Silver's `MERGE`
-condition — `whenMatchedUpdateAll(condition="s.source_lsn > t.source_lsn")`. That single
-comparison is what prevents a stale or replayed event from resurrecting a deleted order
-or overwriting a newer state with an older one, regardless of what order microbatches
-happen to process events in.
+makes no correctness claim beyond "I recorded what arrived, if it parsed structurally"),
+but in Silver's `MERGE` condition, which orders on `(source_lsn, kafka_offset)` as a
+composite key — `source_lsn` alone ties during Debezium's initial snapshot (every
+snapshot row shares one point-in-time LSN; see `docs/decisions.md`), so `kafka_offset`
+(a true, gapless, per-partition sequence) breaks the tie. That comparison is what
+prevents a stale or replayed event from resurrecting a deleted order or overwriting a
+newer state with an older one, regardless of what order microbatches happen to process
+events in. Business-content correctness (valid order_status/currency/amount/timestamps,
+not just envelope structure) is Silver's own job too, via the validation step
+immediately before the dedup/MERGE — `mart_order_status` applies a narrower version of
+the same business-validity check itself, since it reads `bronze_cdc` directly and
+doesn't benefit from Silver's validation at all (see `docs/decisions.md`).
 
 **Resource footprint:** the CDC path adds 3 containers (`debezium-connect`, `spark-cdc`,
 `spark-cdc-silver`) plus `cdc-exporter` on top of the existing single-broker-by-default

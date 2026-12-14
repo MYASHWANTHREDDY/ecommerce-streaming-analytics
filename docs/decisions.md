@@ -145,3 +145,77 @@ resolution step at all.
 **Limitation:** every event is now bucketed by UTC calendar date regardless of where
 the business actually operates; a future requirement for "business-local day boundaries"
 would need an explicit, documented timezone conversion, not implicit session state.
+
+## Marts have no cross-statement transactional atomicity — confirmed by testing, not assumed
+
+**Context:** every `dbt build` run has always printed a recurring, non-fatal
+`DbtInternalError: Tried to commit transaction on connection "...", but it does not
+have one open!` traceback. It never failed a build, but its cause and blast radius
+were undocumented. A correctness audit traced it to its root cause and tested the
+actual guarantees (or lack of them) it implies.
+
+**Root cause, confirmed by reading `profiles.yml` and the dbt-duckdb adapter source:**
+`profiles.yml` sets `disable_transactions: true`, required because DuckDB can't
+write to two attached databases (the local in-memory `main` catalog, then the
+`analytics_db`-attached Postgres) inside one dbt-managed transaction — attempting it
+fails every model with "Attempting to write to database ... in a transaction that
+has already modified database". With transactions disabled, every statement dbt
+issues commits independently (DuckDB's own autocommit behavior), but dbt's normal
+per-connection lifecycle still calls `commit_if_has_connection()` regardless — which
+finds no open transaction to commit, hence the harmless but recurring error line.
+
+**What this means in practice, confirmed via `dbt --debug` on a real build (see
+`docs/test-matrix.md`):** every mart (via the project-level `+post-hook` in
+`dbt_project.yml`, not just `mart_order_status`) runs as this exact sequence of
+**six independently-committing statements**, with no rollback possible across any of
+them:
+1. `DELETE FROM analytics_db.marts.<mart>`
+2. `INSERT INTO analytics_db.marts.<mart> SELECT * FROM <local table>`
+3. `DELETE FROM analytics_db.marts.pipeline_progress WHERE job_name = ...`
+4. `INSERT INTO analytics_db.marts.pipeline_progress ...`
+5. (mart_order_status only) `DELETE FROM analytics_db.marts.mart_order_status_partition_progress WHERE job_name = ...`
+6. (mart_order_status only) `INSERT INTO analytics_db.marts.mart_order_status_partition_progress ...`
+
+The model's own local-table build (`dbt-duckdb`'s `delete+insert` incremental
+strategy, see `dbt/include/duckdb/macros/materializations/incremental_strategy/
+delete_insert.sql`) is itself a separate `DELETE` + `INSERT` pair against the local
+DuckDB table, before any of the six statements above run.
+
+**Confirmed real gaps, most to least severe:**
+- A crash between statements 1 and 2 leaves the live, query-facing
+  `analytics_db.marts.<mart>` table **completely empty** until the next successful
+  run — not stale, not partially updated, empty. This is the most severe gap: any
+  dashboard or direct query hitting the table in that window sees zero rows. No test
+  exercises this specific window (it would require killing the process mid-statement,
+  not attempted here — see Limitations below).
+- A crash between statements 2 and 3, or 4 and 5, leaves `pipeline_progress`/
+  `mart_order_status_partition_progress` stale from the previous run. **Tested and
+  confirmed self-healing**: `mart_order_status`'s recompute is a full aggregate
+  per *affected bucket* (not an incremental delta-sum, see the model's own
+  `recomputed` CTE), so even a fully wiped partition-progress table (tested directly:
+  `DELETE FROM marts.mart_order_status_partition_progress WHERE job_name = ...`,
+  then a normal incremental run) does not double-count — it just redundantly
+  recomputes already-correct buckets to the same correct totals, at the cost of
+  doing more work than a healthy incremental run would.
+- dbt's schema tests (`not_null_...`, `unique_mart_order_status`) run **after** the
+  model and all six post-hook statements have already committed — standard dbt
+  behavior, confirmed here by `--debug` log ordering ("1 of 4 OK created ... 2 of 4
+  PASS test ..."). A failing test does not roll back, does not block, and does not
+  even run before the live Postgres write. Tests here are observability/alerting
+  only, never a write gate.
+
+**Alternatives considered:** wrapping the Postgres-side statements in an explicit
+`BEGIN; ...; COMMIT;` block, or a staging-table-plus-atomic-rename swap. Not
+implemented: both add real complexity (multi-statement pass-through through
+DuckDB's postgres attachment, or a second table and an extra DDL step) for a gap
+whose window is a single local statement's execution time, which already fully
+self-heals except for the "table briefly empty" case — fixing that properly would
+need re-architecting how the project-level post-hook pushes data to Postgres, which
+is a larger change than this audit's scope.
+
+**Limitation:** the crash-between-DELETE-and-INSERT scenario (statements 1–2) was
+analyzed from the compiled SQL and the macro source, not reproduced by actually
+killing the process mid-statement — doing so reliably would need a disposable harness
+beyond this audit's scope. Treat it as a confirmed structural gap, not something
+executed live. If a future need for actual read availability during mart refreshes
+arises, that's the first thing to fix, via the staging-table-swap approach above.

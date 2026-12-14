@@ -72,15 +72,32 @@ CREATE TABLE IF NOT EXISTS marts.mart_order_status (
     PRIMARY KEY (event_date, order_status)
 );
 
--- Tracks each incremental job's last-committed source position, per
--- docs/implementation-plan.md's logical tables list. mart_order_status's own
--- last_processed_lsn column (above) is what actually drives its incremental filter;
--- this table is the dedicated audit/observability record of the same fact, updated by
--- the same dbt run (see mart_order_status.sql's post-hook).
+-- Observability-only record of each incremental job's last-committed source
+-- position (surfaced as cdc_pipeline_progress_lsn in Grafana/Prometheus). Not used
+-- to drive any incremental filter -- a single global LSN can't correctly do that
+-- across a multi-partition Kafka topic (see mart_order_status_partition_progress
+-- below, and docs/decisions.md's "Per-partition offset watermark" entry for why).
 CREATE TABLE IF NOT EXISTS marts.pipeline_progress (
     job_name             TEXT NOT NULL,
     last_committed_lsn   BIGINT,
     run_id               TEXT,
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (job_name)
+);
+
+-- The real incremental cursor mart_order_status.sql uses to discover new events.
+-- Kafka only guarantees ordering *within* a partition; cdc.ops.orders has 3
+-- partitions, so a lower-source_lsn event in one partition can become visible in
+-- Bronze strictly after a higher-source_lsn event in a different partition. A single
+-- global "max LSN seen" watermark would then silently and permanently skip that
+-- lower-LSN event on the next incremental run. Tracking progress per
+-- (job_name, kafka_partition) instead is lossless, because within one partition
+-- Kafka offsets are a true, gapless, strictly-increasing sequence -- see
+-- docs/decisions.md.
+CREATE TABLE IF NOT EXISTS marts.mart_order_status_partition_progress (
+    job_name             TEXT NOT NULL,
+    kafka_partition      INTEGER NOT NULL,
+    last_processed_offset BIGINT NOT NULL,
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (job_name, kafka_partition)
 );

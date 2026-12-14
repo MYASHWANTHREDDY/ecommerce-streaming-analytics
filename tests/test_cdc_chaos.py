@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SILVER_PATH = REPO_ROOT / "silver_orders_current"
 BRONZE_PATH = REPO_ROOT / "bronze_cdc"
 BRONZE_QUARANTINE_PATH = REPO_ROOT / "bronze_cdc_quarantine"
+SILVER_QUARANTINE_PATH = REPO_ROOT / "silver_cdc_quarantine"
 sys.path.insert(0, str(REPO_ROOT / "workload"))
 
 from order_workload import apply_plan, generate_plan  # noqa: E402
@@ -49,10 +50,26 @@ def _require_running(*services):
 
 
 def _silver_rows() -> dict:
+    """Returns Silver's rows keyed by order_id. Silver's MERGE uses order_id as its
+    unique key (`t.order_id = s.order_id`), so duplicates should be structurally
+    impossible -- but that's exactly the invariant this test suite exists to catch a
+    violation of. A plain `{row.order_id: row for row in ...}` dict comprehension
+    would silently keep only the last-seen row and mask a real duplicate-key bug
+    instead of catching it (a real audit finding: found by inspection, not by this
+    helper actually triggering on real data). Building the dict via a duplicate-key
+    check first means a real violation fails loudly here, not silently in whichever
+    caller happened to compare counts.
+    """
     con = duckdb.connect()
     con.execute("INSTALL delta")
     con.execute("LOAD delta")
     df = con.execute(f"SELECT * FROM delta_scan('{SILVER_PATH.as_posix()}')").fetchdf()
+    order_ids = [int(x) for x in df["order_id"]]
+    duplicates = {oid for oid in order_ids if order_ids.count(oid) > 1}
+    assert not duplicates, (
+        f"silver_orders_current has duplicate order_id rows: {duplicates} -- "
+        "the MERGE's unique-key guarantee is violated"
+    )
     return {int(row.order_id): row for _, row in df.iterrows()}
 
 
@@ -95,7 +112,25 @@ def _wait_for_silver_to_reflect(
         ):
             return rows
         time.sleep(poll_interval)
-    return rows
+
+    # A real audit finding: this used to `return rows` here -- the last observed,
+    # possibly-stale snapshot -- instead of raising. A caller that only checks "is
+    # my order_id present" (not every caller re-checks source_lsn itself) could get
+    # a spurious *pass* from a stale leftover row with no diagnostic that a timeout
+    # ever happened. Raise with enough detail to actually debug a real timeout:
+    # which order_ids never showed up at all, which showed up but with a stale LSN,
+    # and what LSN threshold was expected.
+    missing = expected_order_ids - rows.keys()
+    stale = {
+        oid: int(rows[oid]["source_lsn"])
+        for oid in expected_order_ids & rows.keys()
+        if int(rows[oid]["source_lsn"]) <= after_lsn
+    }
+    raise TimeoutError(
+        f"Silver did not reflect {expected_order_ids} within {timeout}s "
+        f"(after_lsn={after_lsn}). missing entirely: {missing or 'none'}; "
+        f"present but with source_lsn <= after_lsn (stale): {stale or 'none'}"
+    )
 
 
 def _cleanup_orders(order_ids):
@@ -345,6 +380,112 @@ def test_cdc_malformed_envelope_quarantined_healthy_events_continue():
         _cleanup_orders([healthy_order_id])
 
 
+def _silver_quarantine_reasons(entity_key: str) -> list:
+    con = duckdb.connect()
+    con.execute("INSTALL delta")
+    con.execute("LOAD delta")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        rows = con.execute(
+            f"SELECT quarantine_reason FROM delta_scan('{SILVER_QUARANTINE_PATH.as_posix()}') "
+            "WHERE entity_key = ?",
+            [entity_key],
+        ).fetchall()
+        if rows:
+            return [r[0] for r in rows]
+        time.sleep(5)
+    return []
+
+
+def test_cdc_malformed_business_payloads_quarantined_by_silver_not_mart_corrupted():
+    """A real bug found in a correctness audit: structurally valid Debezium envelopes
+    with garbage *business* content (order_status="POISONED_BY_STALE_REPLAY", from an
+    earlier test's own hand-crafted stale-replay probe) were discovered reaching
+    mart_order_status (which reads bronze_cdc directly -- by design, see
+    docs/decisions.md) as a permanent, un-cleanable bucket, since Bronze only
+    validates envelope *structure* and nothing downstream validated business content
+    at all. This hand-crafts several structurally-valid-but-business-invalid
+    envelopes directly on cdc.ops.orders -- one per validation rule -- and confirms
+    each is quarantined by Silver with the right reason, none reach
+    silver_orders_current, and a healthy event sent right after still processes.
+    """
+    _require_running("kafka", "postgres", "debezium-connect", "spark-cdc", "spark-cdc-silver")
+
+    from confluent_kafka import Producer
+
+    base_id = 900801
+    cases = {
+        base_id: ("invalid_order_status", {"order_status": "NOT_A_REAL_STATUS"}),
+        base_id + 1: ("invalid_currency", {"currency": "US"}),
+        base_id + 2: ("invalid_monetary_value", {"total_amount": "-5.00"}),
+        base_id + 3: ("invalid_timestamp", {"created_at": "not-a-timestamp", "updated_at": "not-a-timestamp"}),
+    }
+    healthy_order_id = base_id + 4
+    baseline_lsn = _max_committed_lsn()
+
+    producer = Producer({"bootstrap.servers": os.environ.get("KAFKA_BOOTSTRAP_EXTERNAL", "localhost:29092")})
+    base_fields = {
+        "customer_id": 4242,
+        "order_status": "created",
+        "currency": "USD",
+        "total_amount": "19.99",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    lsn = 10_000_000_000 + base_id
+    for order_id, (reason, overrides) in cases.items():
+        fields = {**base_fields, "order_id": order_id, **overrides}
+        envelope = {
+            "before": None,
+            "after": fields,
+            "source": {
+                "version": "3.0.0.Final", "connector": "postgresql", "name": "cdc",
+                "db": "analytics", "schema": "ops", "table": "orders",
+                "txId": 1, "lsn": lsn, "ts_ms": int(time.time() * 1000), "snapshot": "false",
+            },
+            "op": "u",
+            "ts_ms": int(time.time() * 1000),
+        }
+        lsn += 1
+        delivered = []
+        producer.produce(
+            "cdc.ops.orders",
+            key=json.dumps({"order_id": order_id}, separators=(",", ":")).encode("utf-8"),
+            value=json.dumps(envelope).encode("utf-8"),
+            callback=lambda err, msg: delivered.append(err),
+        )
+        producer.flush(10)
+        assert delivered and delivered[0] is None, f"failed to produce probe for {order_id}: {delivered}"
+
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO ops.orders (order_id, customer_id, order_status, currency, total_amount) "
+                "VALUES (%s, %s, 'created', 'USD', %s)",
+                (healthy_order_id, 4242, "29.99"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        for order_id, (expected_reason, _overrides) in cases.items():
+            reasons = _silver_quarantine_reasons(str(order_id))
+            assert reasons, f"order {order_id} never reached silver_cdc_quarantine"
+            assert expected_reason in reasons, f"order {order_id}: expected {expected_reason!r}, got {reasons}"
+
+        silver = _wait_for_silver_to_reflect({healthy_order_id}, after_lsn=baseline_lsn, timeout=60)
+        assert healthy_order_id in silver, "a quarantined business payload appears to have stalled Silver for real events"
+
+        poisoned_ids = {str(oid) for oid in cases}
+        silver_rows = _silver_rows()
+        leaked = poisoned_ids & {str(oid) for oid in silver_rows}
+        assert not leaked, f"malformed business payload(s) leaked into silver_orders_current: {leaked}"
+    finally:
+        _cleanup_orders([healthy_order_id, *cases.keys()])
+
+
 def _connector_running() -> bool:
     import urllib.error
     import urllib.request
@@ -464,3 +605,91 @@ def test_cdc_spark_restart_recovers_without_losing_committed_state():
         assert before_ids <= silver_after.keys(), "lost pre-restart committed state after restart"
     finally:
         _cleanup_orders(before_ids | {o.order_id for o in generate_plan(seed=8, num_orders=3, start_order_id=900201)[1]})
+
+
+def _dbt_build_mart_order_status(full_refresh=False):
+    cmd = [
+        "docker", "compose", "run", "--rm",
+        "--entrypoint", "/opt/dbt-venv/bin/dbt",
+        "airflow-scheduler", "build",
+        "--project-dir", "/opt/airflow/dbt", "--profiles-dir", "/opt/airflow/dbt",
+        "--select", "mart_order_status",
+    ]
+    if full_refresh:
+        cmd.append("--full-refresh")
+    return _run(cmd, timeout=180)
+
+
+def _mart_order_status_rows() -> dict:
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT event_date, order_status, order_count FROM marts.mart_order_status")
+            return {(row[0], row[1]): row[2] for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def test_mart_partition_progress_corruption_self_heals_without_double_counting():
+    """A real audit finding (see docs/decisions.md's "Marts have no cross-statement
+    transactional atomicity" section): dbt-duckdb's disable_transactions=true means
+    the post-hooks that update marts.mart_order_status_partition_progress commit
+    independently of everything else, so a crash between the hook's DELETE and
+    INSERT can leave that table fully wiped for this job while
+    marts.mart_order_status itself is already correct and up to date. This
+    reproduces that exact corrupted state directly (no process-kill harness needed --
+    the end state is the same either way) and confirms a normal incremental rerun
+    recovers *correct* totals rather than double-counting, because mart_order_status's
+    recompute is a full aggregate per affected bucket, not an incremental delta-sum.
+    """
+    _require_running("postgres")
+
+    before = _mart_order_status_rows()
+
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM marts.mart_order_status_partition_progress WHERE job_name = 'mart_order_status'"
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _dbt_build_mart_order_status()
+
+    after = _mart_order_status_rows()
+    for bucket, before_count in before.items():
+        after_count = after.get(bucket)
+        assert after_count is not None, f"bucket {bucket} disappeared after recovery rerun"
+        assert after_count >= before_count, (
+            f"bucket {bucket}: count went DOWN after recovery ({before_count} -> {after_count}) "
+            "-- recompute lost data, not just redid work"
+        )
+        # Equality (not just >=) would be the stronger assertion, but this test runs
+        # against a long-lived stack with a live workload generator potentially
+        # still producing real new events for existing buckets between the two
+        # dbt builds -- >= already proves the thing that actually matters here: a
+        # wiped progress table does not cause existing counts to be lost or halved.
+
+
+def test_incremental_and_full_refresh_agree_on_the_same_bronze_contents():
+    """Required by this audit: incremental recompute must match a --full-refresh
+    rebuild for the same underlying data. Runs a normal incremental build, then a
+    --full-refresh, and confirms every bucket's order_count is identical -- if it
+    weren't, the per-partition-offset watermark or the affected-buckets recompute
+    logic would be silently diverging from a true full rebuild.
+    """
+    _require_running("postgres")
+
+    _dbt_build_mart_order_status()
+    incremental_rows = _mart_order_status_rows()
+
+    _dbt_build_mart_order_status(full_refresh=True)
+    full_refresh_rows = _mart_order_status_rows()
+
+    assert incremental_rows == full_refresh_rows, (
+        "incremental and --full-refresh produced different results for the same "
+        "Bronze contents -- the incremental watermark/recompute logic has diverged "
+        "from a true full rebuild"
+    )

@@ -9,7 +9,7 @@ Polls, every POLL_INTERVAL_SECONDS:
   - Kafka Connect's REST status for the orders connector (cdc_connector_up,
     cdc_connector_task_failed)
   - row counts straight off the real Delta tables via DuckDB's delta_scan (cdc_bronze_*,
-    cdc_silver_orders_current_rows)
+    cdc_silver_orders_current_rows, cdc_silver_quarantine_rows)
   - marts.pipeline_progress in Postgres (cdc_pipeline_progress_lsn)
 
 Serves plain-text Prometheus exposition format on /metrics -- stdlib http.server only,
@@ -36,6 +36,7 @@ CONNECTOR_NAME = os.environ.get("CONNECTOR_NAME", "orders-connector")
 BRONZE_CDC_PATH = os.environ.get("BRONZE_CDC_PATH", "/data/bronze_cdc")
 BRONZE_CDC_QUARANTINE_PATH = os.environ.get("BRONZE_CDC_QUARANTINE_PATH", "/data/bronze_cdc_quarantine")
 SILVER_ORDERS_CURRENT_PATH = os.environ.get("SILVER_ORDERS_CURRENT_PATH", "/data/silver_orders_current")
+SILVER_CDC_QUARANTINE_PATH = os.environ.get("SILVER_CDC_QUARANTINE_PATH", "/data/silver_cdc_quarantine")
 POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "postgres")
 POSTGRES_PORT = os.environ.get("POSTGRES_PORT", "5432")
 POSTGRES_DB = os.environ.get("POSTGRES_DB", "analytics")
@@ -102,6 +103,7 @@ def _scrape_once() -> None:
         "cdc_bronze_rows": _delta_row_count(BRONZE_CDC_PATH),
         "cdc_bronze_quarantine_rows": _delta_row_count(BRONZE_CDC_QUARANTINE_PATH),
         "cdc_silver_orders_current_rows": _delta_row_count(SILVER_ORDERS_CURRENT_PATH),
+        "cdc_silver_quarantine_rows": _delta_row_count(SILVER_CDC_QUARANTINE_PATH),
         "cdc_pipeline_progress_lsn": _pipeline_progress_lsn(),
     }
     text = _render(metrics)

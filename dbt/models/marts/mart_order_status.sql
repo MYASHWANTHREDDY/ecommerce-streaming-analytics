@@ -45,11 +45,19 @@
     materialized='incremental',
     unique_key=['event_date', 'order_status'],
     incremental_strategy='delete+insert',
+    pre_hook=[
+      "{{ claim_mart_run_lock_insert_if_missing('mart_order_status') }}",
+      "{{ claim_mart_run_lock_update_if_stale('mart_order_status') }}",
+      "{{ claim_mart_run_lock_check('mart_order_status') }}",
+      "create or replace table main.mart_order_status__run_boundary as select kafka_partition, max(kafka_offset) as max_offset from {{ source('cdc', 'bronze_cdc') }} group by kafka_partition",
+      "{{ check_mart_partitions_not_reset_backward('mart_order_status', 'main.mart_order_status__run_boundary', 'analytics_db.marts.mart_order_status_partition_progress') }}"
+    ],
     post_hook=[
       "DELETE FROM analytics_db.marts.pipeline_progress WHERE job_name = 'mart_order_status'",
       "INSERT INTO analytics_db.marts.pipeline_progress (job_name, last_committed_lsn, run_id, updated_at) SELECT 'mart_order_status', COALESCE(MAX(last_processed_lsn), 0), '{{ invocation_id }}', now() FROM {{ this }}",
       "DELETE FROM analytics_db.marts.mart_order_status_partition_progress WHERE job_name = 'mart_order_status'",
-      "INSERT INTO analytics_db.marts.mart_order_status_partition_progress (job_name, kafka_partition, last_processed_offset, updated_at) SELECT 'mart_order_status', kafka_partition, max(kafka_offset), now() FROM {{ source('cdc', 'bronze_cdc') }} GROUP BY kafka_partition"
+      "INSERT INTO analytics_db.marts.mart_order_status_partition_progress (job_name, kafka_partition, last_processed_offset, updated_at) SELECT 'mart_order_status', kafka_partition, max_offset, now() FROM main.mart_order_status__run_boundary",
+      "{{ release_mart_run_lock('mart_order_status') }}"
     ]
   )
 }}
@@ -63,17 +71,39 @@
 -- "max LSN ever seen" watermark would then silently and permanently skip that
 -- lower-LSN event on the next incremental run -- real, not hypothetical, under
 -- concurrent writes across multiple orders. Per-partition *offset* progress is
--- lossless because within one partition, Kafka offsets are a true, gapless,
--- strictly-increasing sequence with no analogous cross-partition race. See
+-- lossless because within one partition, Kafka offsets are strictly monotonically
+-- increasing and never reused -- not necessarily gapless (see
+-- dbt/macros/mart_partition_boundary.sql's note on why this model never assumes
+-- gaplessness), which is all the comparisons below actually rely on. See
 -- docs/decisions.md and tests/test_mart_watermark.py.
+--
+-- A second, subtler race this model used to have: the post-hook that advances
+-- per-partition progress used to re-query bronze_cdc's *current* max(kafka_offset)
+-- independently, after the model's own SELECT had already run. Bronze is an
+-- append-only stream under continuous write from spark-cdc, so if new commits
+-- landed in that gap, the post-hook would record progress *past* data the model
+-- never actually included in this run's output -- those events would then be
+-- silently and permanently skipped, exactly the same failure mode the
+-- per-partition-vs-global fix above was meant to close, just introduced a
+-- different way. Fixed by capturing one fixed boundary (max offset per partition)
+-- in a pre_hook, *before* the model body runs, into a local table; both the model's
+-- own SELECT (via mart_order_status__run_boundary below) and the post-hook that
+-- advances progress (see the post_hook list above) read that same captured
+-- snapshot instead of each independently re-querying the live source at a
+-- different moment. Confirmed empirically that a model's pre_hook, body, and
+-- post_hook share one DuckDB session within a single dbt invocation, so this local
+-- table set up in pre_hook is visible to both.
+with run_boundary as (
+    select * from main.mart_order_status__run_boundary
+),
 
-with raw_events as (
+raw_events as (
     select
-        entity_key,
-        op,
-        source_lsn,
-        kafka_partition,
-        kafka_offset,
+        e.entity_key,
+        e.op,
+        e.source_lsn,
+        e.kafka_partition,
+        e.kafka_offset,
         -- Deliberately not to_timestamp(...)::date: that cast resolves through
         -- DuckDB's *session* TimeZone setting, so the same source_ts_ms bucketed
         -- into a different calendar date depending on where the query ran (verified:
@@ -88,13 +118,20 @@ with raw_events as (
         -- date -- verified directly: CAST(epoch_ms('2026-01-01 18:30:00') / 86400000
         -- AS INTEGER) resolved to 2026-01-02. FLOOR forces truncation toward the
         -- correct (earlier) day regardless of the fractional part.
-        date '1970-01-01' + cast(floor(source_ts_ms / 86400000.0) as integer) as event_date,
+        date '1970-01-01' + cast(floor(e.source_ts_ms / 86400000.0) as integer) as event_date,
         case
-            when op = 'd' then 'deleted'
-            else json_extract_string(after_json, '$.order_status')
+            when e.op = 'd' then 'deleted'
+            else json_extract_string(e.after_json, '$.order_status')
         end as order_status
-    from {{ source('cdc', 'bronze_cdc') }}
-    where op != 't'
+    from {{ source('cdc', 'bronze_cdc') }} e
+    -- Restricts this run's *entire* input to the boundary captured above, not just
+    -- the incremental delta below -- on both incremental and --full-refresh runs.
+    -- Without this, --full-refresh would rebuild from whatever Bronze happens to
+    -- contain at the moment each row of this query is scanned, which is the same
+    -- kind of inconsistency the boundary capture exists to prevent, not just an
+    -- incremental-only concern.
+    inner join run_boundary b on b.kafka_partition = e.kafka_partition
+    where e.op != 't' and e.kafka_offset <= b.max_offset
 ),
 
 -- Excludes events whose resulting order_status is not one of the real, closed set

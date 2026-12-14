@@ -11,8 +11,9 @@ actually processed.
 
 The fix tracks progress per (job_name, kafka_partition) instead, in
 marts.mart_order_status_partition_progress, keyed on Kafka offset -- which, within a
-single partition, is a true, gapless, strictly-increasing sequence with no analogous
-cross-partition race.
+single partition, is strictly monotonically increasing and never reused (not
+necessarily gapless -- see dbt/macros/mart_partition_boundary.sql), with no
+analogous cross-partition race.
 
 These tests extract the model's real join/filter predicate text (so a regression back
 to the global-LSN approach fails here) and execute that exact text against a

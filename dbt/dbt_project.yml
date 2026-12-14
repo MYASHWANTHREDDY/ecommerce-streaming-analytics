@@ -24,6 +24,26 @@ models:
       # plain SQL through the same DuckDB connection, which is a supported,
       # unsurprising mechanism. Verified against a real attached Postgres
       # before being treated as settled.
+      #
+      # These two statements are NOT wrapped in one Postgres transaction --
+      # disable_transactions: true is required here (see profiles.yml's own
+      # comment), and dbt-duckdb issues each post-hook list entry as its own
+      # separately-committing statement regardless. A genuinely atomic
+      # Postgres-side swap (DELETE+INSERT as data-modifying CTEs inside one
+      # top-level SELECT, run via postgres_query()) was tried and verified to
+      # work in isolation, but fails once routed through an actual dbt hook:
+      # dbt-duckdb wraps every hook statement that looks like a SELECT in its
+      # own `COPY (<hook text>) TO STDOUT (FORMAT binary)` for result-preview
+      # purposes, and that wrapping pushes the swap's WITH clause below the top
+      # level of what Postgres receives -- which Postgres categorically
+      # disallows for a WITH clause containing a data-modifying statement,
+      # regardless of how the statement is written. See docs/decisions.md's
+      # "Marts have no cross-statement transactional atomicity" entry for the
+      # documented limitation this leaves, and
+      # tests/test_mart_publish_recovery.py for a live test demonstrating that
+      # a forced mid-publish failure still ends in a complete, non-empty, non-
+      # duplicated table after the next successful run -- reliable recovery,
+      # not atomicity.
       +post-hook:
         - "DELETE FROM analytics_db.marts.{{ this.identifier }}"
         - "INSERT INTO analytics_db.marts.{{ this.identifier }} SELECT * FROM {{ this }}"

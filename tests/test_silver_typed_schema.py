@@ -42,6 +42,34 @@ def test_typed_columns_are_computed_only_after_validation():
     assert validation_filter_pos < typed_column_pos
 
 
+def test_legacy_rows_are_backfilled_not_left_permanently_null():
+    """A correctness-audit finding on top of the original migration: ADD COLUMNS
+    alone leaves every pre-existing row's three new columns NULL until the next
+    real change touches that row (whenMatchedUpdateAll backfills on update) -- for
+    an order that's already reached its terminal state and never changes again,
+    that gap is permanent, not transient, silently leaving this table's monetary
+    precision incomplete for exactly the historical rows most likely to be
+    queried. The fix backfills every pre-existing row in the same migration run,
+    via a single Delta UPDATE (not a full-table rewrite) using the same
+    try_cast/try_to_timestamp parsing real validation already uses -- verified
+    directly against a real throwaway Spark+Delta table (not just this text
+    check): a pre-migration row with real string values backfilled correctly, and
+    a deleted row's legitimately-NULL columns stayed NULL rather than getting a
+    fabricated value.
+    """
+    assert "UPDATE delta.`{SILVER_ORDERS_CURRENT_PATH}`" in _SRC
+    assert "try_cast(total_amount AS DECIMAL(12,2))" in _SRC
+    assert "try_to_timestamp(created_at)" in _SRC
+    assert "try_to_timestamp(updated_at)" in _SRC
+    # The backfill must run *after* ADD COLUMNS (the columns have to exist first)
+    # and must only touch rows still missing a typed value, not blindly overwrite
+    # rows a later microbatch has already correctly populated.
+    add_columns_pos = _SRC.index("ADD COLUMNS (total_amount_decimal")
+    backfill_pos = _SRC.index("UPDATE delta.`{SILVER_ORDERS_CURRENT_PATH}`")
+    assert add_columns_pos < backfill_pos
+    assert "WHERE total_amount_decimal IS NULL OR created_at_ts IS NULL OR updated_at_ts IS NULL" in _SRC
+
+
 def test_typed_columns_flow_into_the_merge_source():
     select_block = _SRC[_SRC.index(".select(\n            \"order_id\"") :]
     assert '"total_amount_decimal"' in select_block.split(")", 1)[0]

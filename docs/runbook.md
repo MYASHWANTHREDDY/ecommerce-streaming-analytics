@@ -105,6 +105,50 @@ rm -rf bronze_cdc/ bronze_cdc_quarantine/ silver_orders_current/ checkpoints/ iv
 (`make clean` does this for the whole project, including the original pipeline's own
 `bronze/`/`bronze_fulfillment/`/`checkpoints/` artifacts.)
 
+### The same reset must also clear `mart_order_status`'s tracked progress
+
+A second correctness audit added a guard to `dbt/models/marts/mart_order_status.sql`'s
+pre_hook specifically for this scenario: if Bronze's own Delta table (or the Kafka
+topic underneath it) was reset/recreated per the procedure above, the mart's
+per-partition tracked progress (`marts.mart_order_status_partition_progress`) can end
+up recording a `last_processed_offset` *higher* than what the now-reset Bronze
+actually contains for that partition. Left unhandled, the model's boundary-capture
+pre_hook would restrict its input to a boundary lower than progress already claims is
+done, silently reprocessing nothing and leaving the mart permanently stuck. The
+pre_hook now detects this (comparing the freshly captured boundary against tracked
+progress) and fails the build loudly instead, with an error naming the affected
+partition.
+
+**If you hit that error, it means you reset Bronze/Kafka without also resetting this
+mart's tracked progress. Fix: clear both progress tables for this job, deliberately,
+as part of the same reset that cleared Bronze/Kafka — not in isolation:**
+
+```bash
+docker compose exec postgres psql -U pipeline -d analytics -c \
+  "DELETE FROM marts.pipeline_progress WHERE job_name = 'mart_order_status'; \
+   DELETE FROM marts.mart_order_status_partition_progress WHERE job_name = 'mart_order_status';"
+```
+
+Then rerun with `--full-refresh` so the mart's own data (not just its progress
+tracking) is rebuilt consistently from the reset Bronze table, rather than mixing
+pre-reset and post-reset rows.
+
+### A stuck `mart_order_status` processing lock
+
+The same audit added a Postgres row lock (`marts.mart_order_status_run_lock`) so two
+concurrent `dbt build` runs targeting this model can't corrupt each other's progress.
+A lock is automatically reclaimed if it's more than 10 minutes old (covers a crashed
+run that never released it), so this should self-heal without intervention in the
+normal case. If a build fails immediately with "another dbt run already holds the
+processing lock" and you're confident no other build is actually running (e.g. you
+just killed one and want to retry sooner than the 10-minute auto-reclaim), clear it
+manually:
+
+```bash
+docker compose exec postgres psql -U pipeline -d analytics -c \
+  "DELETE FROM marts.mart_order_status_run_lock WHERE job_name = 'mart_order_status';"
+```
+
 ## Resetting just the CDC connector (without touching Kafka/Postgres)
 
 If you need to change connector config (e.g. during this project's own
@@ -178,11 +222,16 @@ other upsert -- idempotent either way, since it's still gated by `source_lsn`.
 
 Malformed Debezium envelopes (anything that fails to parse as JSON, or parses but is
 missing `op`) land in the `bronze_cdc_quarantine` Delta table with the original raw
-string and why it was flagged, instead of crashing the Bronze stream or being silently
-dropped. `cdc_bronze_quarantine_rows` on the exporter should stay at 0 in normal
-operation — a nonzero value means something upstream (Debezium config, a manual Kafka
-produce, etc.) is producing payloads Bronze doesn't recognize, worth investigating
-directly rather than ignoring.
+string and why it was flagged (`reason='unparseable_envelope'`), instead of crashing
+the Bronze stream or being silently dropped. A second correctness audit added a
+second reason, `reason='tombstone_missing_key'`: a NULL-value Kafka message with no
+key is neither a valid Debezium tombstone (which always carries the deleted row's real
+key) nor a parseable envelope — previously this fell through both checks silently and
+vanished at Silver's `op != 't'` filter without ever being counted anywhere; now it's
+quarantined like any other malformed message. `cdc_bronze_quarantine_rows` on the
+exporter should stay at 0 in normal operation — a nonzero value means something
+upstream (Debezium config, a manual Kafka produce, etc.) is producing payloads Bronze
+doesn't recognize, worth investigating directly rather than ignoring.
 
 Separately, Silver validates business *content* (order_status/currency/amount/
 timestamps/ordering metadata against the real closed set of valid values, not just
@@ -193,4 +242,8 @@ correctness audit after a malformed test record was found reaching
 This should also stay at 0 in normal operation from real Postgres traffic — a nonzero
 value means a structurally-valid envelope carried business content that doesn't match
 `ops.orders`' real constraints (e.g. an order_status outside `{created, paid, shipped,
-cancelled, refunded}`), worth investigating the same way.
+cancelled, refunded}`), worth investigating the same way. This write is a Delta MERGE
+keyed on Kafka's own `(topic, partition, offset)` identity, not a blind append —
+added in a second correctness audit so a retried microbatch (Spark's `foreachBatch`
+gives no cross-sink atomicity within one batch, so a failure after this write but
+before the batch fully commits can replay it) can't duplicate quarantine rows.

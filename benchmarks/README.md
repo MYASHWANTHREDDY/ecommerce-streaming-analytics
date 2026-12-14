@@ -131,3 +131,44 @@ within the next trigger," not a slow cold-start. Reproduced as an automated test
   together per `docs/runbook.md`'s checkpoint-reset rule, `make up`, re-register the
   connector) and the full chaos suite was re-run clean against it — see
   `docs/resume-evidence.md` item 23 for the exact sequence and result.
+
+## Re-measured after a second correctness-audit round (2026-12-13, same machine)
+
+This round's changes (the dbt watermark boundary-race fix, Silver's idempotent
+quarantine MERGE, the keyless-tombstone quarantine check, and the typed-column
+legacy-row backfill) don't touch this benchmark's measured path at all — none of
+them change how a normal, valid order flows through Bronze's append or Silver's
+MERGE — but per this project's own rule ("do not reuse old benchmark results as
+proof for a changed implementation"), the numbers were re-measured against the
+actual post-fix pipeline rather than assumed unchanged:
+
+```bash
+python benchmarks/cdc_benchmark.py --num-orders 50  --start-order-id 5102000
+python benchmarks/cdc_benchmark.py --num-orders 200 --start-order-id 5100000
+```
+
+| Run | Orders | Insert throughput (Postgres side) | P50 latency | P95 latency | Min | Max |
+|---|---|---|---|---|---|---|
+| 1 | 50 | 1210.9 orders/sec | 12.84s | 12.86s | 12.83s | 12.87s |
+| 2 | 200 | 1386.0 orders/sec | 6.49s | 6.55s | 6.41s | 6.56s |
+
+Zero missing records in either run (50/50, 200/200). Both runs land in the same
+general band the previous round measured (6-15 seconds, dominated by microbatch
+trigger intervals rather than data volume or order count, as the previous round's
+note above already found) — no measurable regression from this round's fixes.
+
+**A benchmark-correctness fix found and exercised during this very re-measurement,
+not just in theory:** `cdc_benchmark.py`'s visibility check only ever asked "does
+this order_id exist in Silver at all", not "does this row reflect what *this* run
+just inserted". A stale row left behind by an earlier run using an overlapping
+`--start-order-id` range (the default is a fixed constant, reused on every
+invocation unless explicitly overridden) would satisfy that check on the very first
+poll, producing a near-zero bogus latency reading for an order this run never
+actually caused Silver to update — silently wrong, not a crash, so a contaminated
+run would not be caught by the benchmark simply completing normally. The benchmark
+now fails fast with a clear error if any order_id in its target range already
+exists in Silver, before inserting anything. This isn't a hypothetical: the first
+attempt at this round's own 200-order re-measurement (`--start-order-id 5003000`,
+chosen without checking what a previous ad hoc test run had already used) hit this
+exact guard and was rejected before producing a number — the run that actually
+appears in the table above used a different, clean range instead.

@@ -107,16 +107,29 @@ def main():
     # confirmed empirically, not assumed, by consuming the real topic after a DELETE.
     is_tombstone = col("json_value_str").isNull() & col("key_parsed.order_id").isNotNull()
 
+    # A NULL-value Kafka message is only a valid Debezium tombstone if it also carries
+    # the deleted row's key -- tombstones.on.delete=true always produces one with a
+    # real key (Debezium never emits a keyless tombstone by design). A NULL-value
+    # message with no key is neither a valid tombstone nor a parseable envelope.
+    # Previously this fell through both checks silently: is_malformed only looked at
+    # non-null values, is_tombstone requires a real key, so op and entity_key both
+    # resolved to NULL for such a row and it vanished at Silver's `op != 't'` filter
+    # (NULL != 't' is NULL, not true, so Spark's filter drops it) without ever being
+    # counted or quarantined anywhere.
+    is_invalid_tombstone = col("json_value_str").isNull() & col("key_parsed.order_id").isNull()
+
     envelope = from_json(col("json_value_str"), _ENVELOPE_SCHEMA)
     df = df.withColumn("envelope", envelope)
 
     # Malformed: a non-null value that didn't parse into the expected envelope shape at
-    # all (bad JSON, or valid JSON missing the `op` field every real envelope has).
-    # Anything else -- extra/missing optional sub-fields -- Spark's permissive from_json
-    # already tolerates by nulling just that sub-field, not refusing the whole record.
-    is_malformed = col("json_value_str").isNotNull() & (
+    # all (bad JSON, or valid JSON missing the `op` field every real envelope has), or
+    # a keyless tombstone (see is_invalid_tombstone above). Anything else -- extra/
+    # missing optional sub-fields -- Spark's permissive from_json already tolerates by
+    # nulling just that sub-field, not refusing the whole record.
+    is_unparseable_envelope = col("json_value_str").isNotNull() & (
         col("envelope").isNull() | col("envelope.op").isNull()
     )
+    is_malformed = is_unparseable_envelope | is_invalid_tombstone
 
     bronze_df = (
         df.filter(~is_malformed)
@@ -165,7 +178,12 @@ def main():
 
     quarantine_df = (
         df.filter(is_malformed)
-        .withColumn("reason", lit("unparseable_envelope"))
+        .withColumn(
+            "reason",
+            when(is_invalid_tombstone, lit("tombstone_missing_key")).otherwise(
+                lit("unparseable_envelope")
+            ),
+        )
         .withColumn("ingestion_ts", current_timestamp())
         .withColumn("event_date", to_date(col("ingestion_ts")))
         .select(

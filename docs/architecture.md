@@ -52,7 +52,8 @@ makes no correctness claim beyond "I recorded what arrived, if it parsed structu
 but in Silver's `MERGE` condition, which orders on `(source_lsn, kafka_offset)` as a
 composite key — `source_lsn` alone ties during Debezium's initial snapshot (every
 snapshot row shares one point-in-time LSN; see `docs/decisions.md`), so `kafka_offset`
-(a true, gapless, per-partition sequence) breaks the tie. That comparison is what
+(strictly monotonically increasing and never reused within a partition, not
+necessarily gapless -- see dbt/macros/mart_partition_boundary.sql) breaks the tie. That comparison is what
 prevents a stale or replayed event from resurrecting a deleted order or overwriting a
 newer state with an older one, regardless of what order microbatches happen to process
 events in. Business-content correctness (valid order_status/currency/amount/timestamps,

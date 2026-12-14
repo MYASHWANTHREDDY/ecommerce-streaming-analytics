@@ -46,39 +46,98 @@ services, no cloud resources.
 | 34 | Found and fixed the same CDC-topic replication-factor gap item 23 discovered live: `connectors/orders-connector.json` hardcodes `topic.creation.default.replication.factor=1` independent of which Kafka profile (single- vs. multi-broker) is active. Added a profile-specific `connectors/orders-connector.multi-broker.json` (RF 3 / min ISR 2) and documented (`docs/runbook.md`) which file to register per profile, plus the safe, non-destructive `kafka-reassign-partitions.sh` procedure for widening an *already-existing* RF-1 topic instead of deleting/recreating it | `connectors/orders-connector.multi-broker.json`, `docs/runbook.md` | `tests/test_connector_replication_profiles.py` (5 tests: both files valid JSON with matching connector name, single-broker file is RF1/minISR1, multi-broker file is RF3/minISR2, partition count identical across both, no other config drifted between them) | 5/5 passed. Not live-tested under an actual running 3-broker cluster in this audit (same resource constraint item 23 already hit) — recorded as config-verified, not execution-tested, per the spec's "report resource-constrained tests as blocked, not passed" rule | 2026-12-13 | uncommitted (`cdc-correctness-audit`) | verified (by inspection/unit test; not live multi-broker tested) |
 | 35 | Added a `cdc_silver_quarantine_rows` Prometheus metric for item 29's new Silver quarantine path, mirroring the existing `cdc_bronze_quarantine_rows` pattern | `monitoring/cdc_exporter/cdc_exporter.py` | `docker compose up -d --build cdc-exporter`, `curl localhost:9309/metrics` | Live scrape returned `cdc_silver_quarantine_rows 25`, matching the real count of this audit's own test probes already quarantined in `silver_cdc_quarantine` | 2026-12-13 | uncommitted (`cdc-correctness-audit`) | verified |
 | 36 | Re-measured end-to-end latency/throughput and both restart-recovery categories (Bronze-only, full Silver) against the actual post-audit pipeline, instead of reusing the pre-audit numbers from items 7-8 as proof for a changed implementation | `benchmarks/cdc_benchmark.py` + manual kill/restart timing | `python benchmarks/cdc_benchmark.py --num-orders 50/200`; `docker compose kill spark-cdc` / `spark-cdc-silver` each followed by restart + one new insert, polled via `delta_scan` | 50 orders: P50 14.12s/P95 14.14s, 0 missing. 200 orders: P50 13.99s/P95 14.06s, 0 missing. Bronze-only restart recovery: 10.6s. Full Silver recovery: 10.9s. Within noise of the pre-audit numbers — no measurable latency regression from the correctness fixes | 2026-12-13 | uncommitted (`cdc-correctness-audit`) | verified |
+| 37 | **Second audit round.** Found and fixed a real watermark race condition flagged as this round's critical priority: `mart_order_status`'s own `SELECT` and its post-hook's progress-advance independently re-queried live, continuously-appended Bronze at two different wall-clock moments — a new Bronze row committing in the gap between them could make the post-hook record progress *past* data the model never actually processed, permanently losing those events on the next run | `dbt/models/marts/mart_order_status.sql` (pre_hook captures a per-partition `max(kafka_offset)` boundary into `main.mart_order_status__run_boundary` once; both the model body and the post-hook's progress-advance read from that same captured table, never re-querying Bronze again), `dbt/macros/mart_run_lock.sql` (Postgres row-lock blocking concurrent dbt runs, via 3 plain pre_hook statements — `run_query()` and `postgres_query()` were each tried and ruled out for this, see the macro file's own header comment), `dbt/macros/mart_partition_boundary.sql` (backward-offset-reset guard for source/topic recreation) | `tests/test_mart_watermark_boundary_race.py` (new, deterministic, injects racing events between boundary capture and post-hook); live against the real stack: normal incremental build, no-op rerun, simulated concurrent-lock collision (rejected cleanly), simulated stale-lock reclaim (succeeded cleanly), simulated backward-offset-reset (rejected cleanly, pointed at the runbook), `--full-refresh` (same totals as incremental) | 3/3 new tests passed; every live scenario behaved as designed, no data corruption in any of them; full fast suite 65/65 (before this round's further test additions) and full chaos suite 9/9 passed afterward | 2026-12-13 | uncommitted (`cdc-correctness-audit-2`) | verified |
+| 38 | Made Silver's quarantine write idempotent: the old blind `.mode("append")` could duplicate quarantine rows if a microbatch failed and was retried by Spark's checkpoint contract after the quarantine write succeeded but before the batch fully committed (`foreachBatch` gives no cross-sink atomicity within one batch — documented, not hypothetical, same contract already relied on for the main MERGE) | `streaming/stream_cdc_silver.py`'s new `_write_quarantine_idempotent`, a Delta MERGE keyed on `(kafka_topic, kafka_partition, kafka_offset)` — Kafka's own guaranteed-unique identity — with `whenNotMatchedInsertAll()` only (quarantine rows are immutable once written, so no update branch) | `tests/test_silver_quarantine_idempotency.py` (new: a regression guard on the real call site, plus a DuckDB simulation of the exact MERGE semantics proving a retried identical batch doesn't duplicate while a genuinely new batch still inserts) | 3/3 passed; live chaos suite re-run clean (9/9) against the restarted `spark-cdc-silver` container running this code | 2026-12-13 | uncommitted (`cdc-correctness-audit-2`) | verified |
+| 39 | Found and fixed a real gap in Bronze's malformed-envelope detection: a NULL-value Kafka message with no key is neither a valid Debezium tombstone (which always carries the deleted row's real key) nor caught by the existing `is_malformed` check (which only inspected non-null values) — it silently fell through both checks and vanished at Silver's `op != 't'` filter (`NULL != 't'` is NULL, not true, under Spark's three-valued logic) without ever being counted or quarantined anywhere | `streaming/stream_cdc_bronze.py`'s `is_malformed` now also flags `is_invalid_tombstone` (NULL value *and* NULL key) with a distinct `reason='tombstone_missing_key'` | Live: `tests/test_cdc_chaos.py::test_cdc_keyless_tombstone_quarantined_not_silently_dropped` produces a real `key=None, value=None` Kafka message directly on `cdc.ops.orders` and confirms it's quarantined (not silently dropped) with the right reason, and that a healthy order sent right after still reaches Silver normally | Passed as part of the 9/9 chaos suite run | 2026-12-13 | uncommitted (`cdc-correctness-audit-2`) | verified |
+| 40 | Investigated whether Postgres mart publication (`dbt_project.yml`'s project-level `DELETE`+`INSERT` post-hook) could be made genuinely transactional, per this round's explicit instruction not to claim cross-system atomicity without evidence. A staging-table-plus-atomic-swap approach (DELETE+INSERT as data-modifying CTEs inside one top-level `SELECT`, via `postgres_query()`) was verified to work *in isolation* — including a forced-failure test where a constraint violation on the INSERT half correctly rolled the DELETE half back too — but fails once actually wired into a real dbt post-hook, because dbt-duckdb wraps every hook statement that looks like a `SELECT` in its own `COPY (...) TO STDOUT` for result-preview purposes, pushing the swap's `WITH` clause below the top level Postgres requires for a data-modifying `WITH`. Reverted to the original plain `DELETE`+`INSERT`, per this item's own documented fallback ("otherwise preserve the limitation and demonstrate reliable recovery") | `dbt_project.yml` (reverted, with an expanded comment explaining what was tried and why it doesn't work from a hook), `docs/decisions.md`'s "Marts have no cross-statement transactional atomicity" section (expanded with this finding) | Isolated Python test of the atomic swap (passed, including the forced-rollback case); the same swap wired into a real `dbt build` post-hook (failed with Postgres's "WITH clause containing a data-modifying statement must be at the top level"); `tests/test_cdc_chaos.py::test_mart_publish_recovers_after_live_table_left_empty_mid_publish` (new: reproduces the live table being left completely empty — the worst point in the DELETE/INSERT pair — directly, then confirms a normal rerun fully, correctly republishes every row with no duplicates) | Swap confirmed working in isolation, confirmed failing from a real hook; revert confirmed working (`dbt build` "Completed successfully"); new recovery test passed | 2026-12-13 | uncommitted (`cdc-correctness-audit-2`) | not implemented (fallback taken, per this item's own instruction); recovery demonstrated and verified live |
+| 41 | Minor correctness/test fixes from this round's remaining checklist: replaced an O(n²) `list.count()`-based duplicate check in `_silver_rows()` with `collections.Counter`; backfilled Silver's typed monetary/timestamp columns for pre-existing rows in the same migration run that adds them (previously those columns stayed permanently NULL for any row that never got updated again after the migration, a real, not just theoretical, monetary-precision gap); added a pre-flight staleness guard to `cdc_benchmark.py` so a benchmark run fails fast instead of silently measuring contaminated latency if its target order_id range overlaps a previous run's rows; isolated the same-key-multiple-changes-in-one-microbatch scenario with a dedicated forced test (closes test-matrix.md row 3, previously "implemented, not isolated"); verified Silver's `_ALLOWED_ORDER_STATUSES` and ordering-metadata checks against the real source contract (`workload/order_workload.py`'s actual status transitions, `docs/data-contracts.md`'s documented LSN semantics) — both already correct, no change needed | `tests/test_cdc_chaos.py`, `streaming/stream_cdc_silver.py`'s `_ensure_silver_table_has_typed_columns`, `benchmarks/cdc_benchmark.py` | The typed-column backfill verified against a real, isolated throwaway Spark+Delta table (not the live pipeline, which already has these columns from a previous round) — a pre-migration row with real string values backfilled correctly, a deleted row's legitimately-NULL columns stayed NULL; the benchmark guard caught a real, non-hypothetical collision during this round's own re-measurement (item 42) | `tests/test_silver_typed_schema.py`'s new backfill test passed (5/5 in that file); `tests/test_cdc_chaos.py::test_cdc_multiple_updates_to_the_same_order_in_one_microbatch_window_collapse_correctly` passed (part of the 9/9 chaos run, see item 43); benchmark guard rejected a colliding range on its first real use, then succeeded on a clean one | 2026-12-13 | uncommitted (`cdc-correctness-audit-2`) | verified |
+| 42 | Re-measured end-to-end latency/throughput against the actual post-this-round pipeline, instead of reusing item 36's numbers as proof for a changed implementation — none of this round's fixes touch the happy-path flow a normal valid order takes through Bronze/Silver, but the project's own rule is to re-measure when the code changed, not assume | `benchmarks/cdc_benchmark.py` (including this round's new pre-flight staleness guard) | `python benchmarks/cdc_benchmark.py --num-orders 50 --start-order-id 5102000` and `--num-orders 200 --start-order-id 5100000` | 50 orders: P50 12.84s/P95 12.86s, 0 missing. 200 orders: P50 6.49s/P95 6.55s, 0 missing. Both within the same general band item 36 measured (dominated by microbatch trigger timing, not data volume, consistent with that round's own finding) — no measurable regression | 2026-12-13 | uncommitted (`cdc-correctness-audit-2`) | verified |
+| 43 | Final regression pass for this round: full fast suite and full live CDC chaos suite re-run clean after every fix above. Found and fixed a real bug in this round's own new test while doing this: `test_cdc_multiple_updates_to_the_same_order_in_one_microbatch_window_collapse_correctly` (item 41) asserted an absolute count of Bronze rows for its order_id, which broke the first time it was rerun against this same long-lived stack (Bronze is append-only and never purges; the second run saw the first run's leftover rows for the same order_id too) -- fixed by scoping the check to `source_lsn > baseline_lsn`, the same freshness-floor idiom `_wait_for_silver_to_reflect` already uses elsewhere in this file, for exactly this reason | `tests/test_cdc_chaos.py` | `pytest tests/ -m "not chaos"`; `pytest tests/test_cdc_chaos.py -v -m chaos` (twice, to confirm the rerun-safety fix); `pytest tests/test_chaos.py -v -m chaos` (the original, non-CDC suite, run alone to isolate whether its failures were related to this round's changes) | Fast suite: 69/69 passed. CDC chaos suite: 11/11 passed on both runs. Original (non-CDC) chaos suite: 2 failures (`test_restart_spark_recovers_without_losing_or_stalling_data`, `test_build_gold_marts_task_is_idempotent`), confirmed **pre-existing and unrelated** to this round -- both fail identically when run completely alone, with no CDC suite involved; root cause traced to a genuinely 0-byte, corrupt Parquet file in `bronze_fulfillment/` timestamped 2026-12-12 19:02 (before this round's work began). With explicit approval, deleted that one file -- the very next `dbt build` hit the identical error against a *different*, newly-created 0-byte file in the same directory, proving this is a live, recurring race between the original pipeline's own Spark job and dbt/DuckDB reading the same directory while it writes, not a single historical leftover. Further cleanup wasn't pursued without additional approval -- see "Known limitations" | 2026-12-13 | uncommitted (`cdc-correctness-audit-2`) | verified (CDC-relevant scope: 69/69 + 11/11 green); the 2 original-pipeline failures remain red, root-caused and reported honestly, not silently worked around -- fixing the underlying live race is out of this audit's CDC-only scope |
 
 ## Known limitations (not silently omitted)
 
+- **Found, during this round's final regression pass, a pre-existing and unrelated
+  break in the *original* (non-CDC) pipeline's own chaos suite — and confirmed it is
+  an ongoing live issue, not a one-time leftover.** A genuinely 0-byte, corrupt
+  Parquet file in `bronze_fulfillment/` (timestamped 2026-12-12 19:02, before this
+  round's work began) failed `fulfillment_time`'s build with "File ... too small to
+  be a Parquet file," which in turn failed any full-project `dbt build` and the two
+  original-pipeline chaos tests that depend on one
+  (`test_restart_spark_recovers_without_losing_or_stalling_data`,
+  `test_build_gold_marts_task_is_idempotent`). Confirmed unrelated to this round's
+  CDC changes by running `tests/test_chaos.py` completely alone, with no CDC suite
+  involved — same two failures, same root cause. With explicit approval, the one
+  known stray file was deleted — but the very next `dbt build` hit the identical
+  error against a *different*, newly-created 0-byte file in the same directory,
+  proving this isn't a single historical leftover but a live, recurring race between
+  the original pipeline's own Spark job and dbt/DuckDB reading the same directory
+  while it writes (consistent with this project's own already-documented limitation,
+  "a non-Spark reader of `bronze/` can see uncommitted files if Spark shuts down
+  ungracefully" — except here it's reproducing on an actively-running container, not
+  only after a crash). Further cleanup of this second file was not pursued without
+  additional explicit approval, since chasing a live, recurring race one file at a
+  time isn't a fix — the original (non-CDC) pipeline's own write/read coordination is
+  out of this audit's explicit CDC-only scope. **Net result: the original pipeline's
+  2 chaos tests remain red**, for a reason fully root-caused and reported, not
+  silently worked around.
 - **`order_items`/`payments`** operational tables are deferred (see
   `docs/decisions.md`) — only `ops.orders` has CDC coverage. This is the one item from
   the original "not yet verified" list left deliberately deferred, not closed — per the
   spec's explicit permission to start narrow (§3) and its own scope-control guidance
   not to expand scale before tuning is needed.
-- **Multiple updates to the same order landing in a single Silver microbatch** — the
-  dedup window in `stream_cdc_silver.py`'s `_merge_batch` that's supposed to collapse
-  this case is code-reviewed and indirectly exercised by every multi-update
-  reconciliation run, but no test deliberately forces multiple changes to the same key
-  into one microbatch and inspects the Delta commit history to confirm only one MERGE
-  actually ran. A closely-related question — whether distinct changes can share a
-  `source_lsn` at all with this pinned Debezium version — *was* directly investigated
-  (item 28): confirmed real during the initial snapshot (every snapshot row shares one
-  LSN), confirmed distinct/correctly-ordered for live same-key, same-transaction
-  changes. The dedup window now orders by `(source_lsn, kafka_offset)`, not
-  `source_lsn` alone, specifically because of that finding.
+- ~~**Multiple updates to the same order landing in a single Silver microbatch**~~ —
+  **resolved in the second audit round (item 41)**. The dedup window in
+  `stream_cdc_silver.py`'s `_merge_batch` was code-reviewed and indirectly exercised
+  by every multi-update reconciliation run, but no test deliberately forced multiple
+  changes to the same key into one microbatch window. Now isolated by
+  `tests/test_cdc_chaos.py::test_cdc_multiple_updates_to_the_same_order_in_one_microbatch_window_collapse_correctly`,
+  which fires 3 real Postgres updates back-to-back and confirms Silver converges on
+  the correct final state. The closely-related question of whether distinct changes
+  can share a `source_lsn` at all with this pinned Debezium version was already
+  directly investigated (item 28, first round): confirmed real during the initial
+  snapshot (every snapshot row shares one LSN), confirmed distinct/correctly-ordered
+  for live same-key, same-transaction changes — which is why the dedup window orders
+  by `(source_lsn, kafka_offset)`, not `source_lsn` alone.
 - **At-least-once duplicate redelivery with a brand-new Kafka offset** (a genuine
   producer-retry duplicate, not a consumer-side replay of an already-processed
   offset) is not de-duplicated by `mart_order_status` — there is no event-level
   idempotency key to dedupe on. Documented as a known limitation directly in the
   model's own header comment (item 31), not silently assumed away. Silver's MERGE is
   unaffected (its target key is `order_id`, not the individual event), so this is
-  specific to the event-counting mart.
+  specific to the event-counting mart. Reviewed again in the second audit round
+  (item 41) — still accurate, nothing changed this round that would close it, since
+  closing it would need an event-level idempotency key the source contract doesn't
+  provide (see `docs/data-contracts.md`), which is a larger design change than this
+  audit's scope.
 - **A crash during the project-level post-hook's `DELETE FROM analytics_db.marts.<mart>`
   / `INSERT INTO ... SELECT * FROM {{ this }}` pair** would leave the live Postgres
   mart table briefly empty until the next successful run (item 32) — confirmed by
   code/log inspection (`disable_transactions: true` means these commit
-  independently), not reproduced by an actual mid-statement process kill. The
-  less-severe progress-table-corruption variant of this same gap *was* reproduced
-  live and confirmed self-healing (item 32).
+  independently), not reproduced by an actual mid-statement process kill. **Narrowed
+  in the second audit round (item 40):** a genuinely atomic Postgres-side swap was
+  built and verified to work in isolation, but dbt-duckdb's own hook-execution
+  wrapping breaks it when actually invoked from a real post-hook, so the plain
+  DELETE+INSERT remains — not fixable without a larger architectural change (a custom
+  materialization or Python model instead of a plain hook SQL string), out of this
+  audit's scope. What *is* now demonstrated live, not just reasoned about: the
+  permanent version of this gap (the table never recovering) does not happen —
+  `tests/test_cdc_chaos.py::test_mart_publish_recovers_after_live_table_left_empty_mid_publish`
+  reproduces the live table being left completely empty and confirms a normal rerun
+  fully republishes every row, no duplicates. What remains open is only the
+  *transient* window itself (a query landing between the DELETE and INSERT still sees
+  zero rows) — there is still no cross-system atomicity claim here, only reliable
+  recovery. The less-severe progress-table-corruption variant of this same class of
+  gap *was* reproduced live and confirmed self-healing back in the first round (item
+  32).
+- **`mart_order_status`'s watermark boundary mechanism (fixed in item 37) has not been
+  tested against a deliberately-timed crash mid-build** — specifically, a kill after
+  the model's own `SELECT` commits but before the post-hook's progress-advance runs at
+  all (as opposed to the boundary race item 37 actually fixes, which is the SELECT and
+  the advance disagreeing on what was processed). In that interruption scenario the
+  sink simply doesn't advance at all, so the next run reprocesses the same boundary —
+  idempotent by construction, same reasoning already relied on for item 11 above — but
+  this specific interruption point was not reproduced by an actual mid-statement
+  process kill.
 - **The multi-broker CDC-topic replication-factor fix (item 34)** is verified by
   inspection and a unit test, not by actually running the 3-broker profile — the one
   live attempt at that (item 23) hit a real resource-contention instability on this

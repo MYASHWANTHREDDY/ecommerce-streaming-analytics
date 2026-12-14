@@ -21,7 +21,7 @@ MART_SQL_PATH = (
     Path(__file__).parent.parent / "dbt" / "models" / "marts" / "mart_order_status.sql"
 )
 
-EXPECTED_BUCKETING_EXPR = "cast(floor(source_ts_ms / 86400000.0) as integer)"
+EXPECTED_BUCKETING_EXPR = "cast(floor(e.source_ts_ms / 86400000.0) as integer)"
 OLD_BUGGY_EXPR = "cast(source_ts_ms / 86400000 as integer)"
 
 
@@ -33,7 +33,7 @@ def _ms(iso_ts: str) -> int:
 def _bucket_date(ts_ms: int, timezone: str = "UTC") -> str:
     con = duckdb.connect()
     con.execute(f"SET TimeZone='{timezone}'")
-    expr = EXPECTED_BUCKETING_EXPR.replace("source_ts_ms", str(int(ts_ms)))
+    expr = EXPECTED_BUCKETING_EXPR.replace("e.source_ts_ms", str(int(ts_ms)))
     row = con.execute(f"SELECT date '1970-01-01' + {expr}").fetchone()
     return row[0].isoformat()
 

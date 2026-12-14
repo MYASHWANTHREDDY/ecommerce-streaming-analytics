@@ -44,6 +44,32 @@ def _silver_order_ids() -> set[int]:
 
 
 def run(num_orders: int, start_order_id: int, poll_interval: float, timeout: float) -> None:
+    # Guards against a real measurement-correctness gap: _silver_order_ids() below
+    # only checks "does this order_id exist in Silver at all", not "does this row
+    # reflect what THIS run is about to insert". A prior benchmark run (or any
+    # other process) that used an overlapping order_id range -- the default
+    # --start-order-id is a fixed constant, reused on every invocation unless
+    # explicitly overridden -- could leave a stale row already present (or a
+    # DELETE still in flight through Kafka/Spark, not yet reflected in Silver) at
+    # the exact moment this run starts polling. That row would satisfy
+    # `visible - first_visible.keys()` on the very first poll, producing a
+    # near-zero latency reading for an order this run never actually caused Silver
+    # to update -- a silently wrong number, not a crash, so it would not get
+    # caught just by the benchmark completing normally. Failing fast here, before
+    # a single row is inserted, means a contaminated range is caught as a clear
+    # error instead of a quietly-too-good latency number.
+    target_ids = set(range(start_order_id, start_order_id + num_orders))
+    already_present = _silver_order_ids() & target_ids
+    if already_present:
+        raise SystemExit(
+            f"{len(already_present)} order_id(s) in the requested range "
+            f"[{start_order_id}, {start_order_id + num_orders}) already exist in "
+            "silver_orders_current (e.g. from a previous benchmark run) -- "
+            "latency measurements for those order_ids would be contaminated by "
+            "stale/pre-existing data, not this run's own inserts. Pick a different "
+            "--start-order-id or clean up the existing rows first."
+        )
+
     conn = _pg_conn()
     commit_times: dict[int, float] = {}
     print(f"Inserting {num_orders} orders one at a time (own transaction each)...")

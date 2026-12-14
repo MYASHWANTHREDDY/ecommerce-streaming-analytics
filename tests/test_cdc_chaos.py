@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import duckdb
@@ -65,7 +66,7 @@ def _silver_rows() -> dict:
     con.execute("LOAD delta")
     df = con.execute(f"SELECT * FROM delta_scan('{SILVER_PATH.as_posix()}')").fetchdf()
     order_ids = [int(x) for x in df["order_id"]]
-    duplicates = {oid for oid in order_ids if order_ids.count(oid) > 1}
+    duplicates = {oid for oid, n in Counter(order_ids).items() if n > 1}
     assert not duplicates, (
         f"silver_orders_current has duplicate order_id rows: {duplicates} -- "
         "the MERGE's unique-key guarantee is violated"
@@ -303,6 +304,91 @@ def test_cdc_stale_update_after_delete_rejected_no_resurrection():
         _cleanup_orders([order_id])
 
 
+def test_cdc_multiple_updates_to_the_same_order_in_one_microbatch_window_collapse_correctly():
+    """Correctness-audit item: Silver's MERGE source dedupes multiple changes to the
+    same order_id within a single microbatch down to one row via a
+    `row_number().over(Window.partitionBy("order_id").orderBy(source_lsn.desc(),
+    kafka_offset.desc()))` window (see stream_cdc_silver.py's `deduped` comment) --
+    documented in a comment, never actually exercised by a test that forces more than
+    one change to the same key to land together. Silver's own trigger is a 10-second
+    `processingTime`, so firing several real Postgres updates back-to-back (all well
+    under a second apart) makes it likely -- not something this test can force
+    deterministically, Spark's own batch boundaries aren't under test control -- that
+    they land in Bronze together and get picked up by the same Silver trigger. Either
+    way (one microbatch or several), the correctness property under test holds
+    regardless: Silver must converge on the *last* real state (by source_lsn, Debezium's
+    actual per-database order), never get stuck on or revert to an intermediate one, and
+    never produce more than the one MERGE-guaranteed row for this order_id.
+    """
+    _require_running("kafka", "postgres", "debezium-connect", "spark-cdc", "spark-cdc-silver")
+
+    order_id = 900303
+    baseline_lsn = _max_committed_lsn()
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO ops.orders (order_id, customer_id, order_status, currency, total_amount) "
+                "VALUES (%s, %s, 'created', 'USD', %s)",
+                (order_id, 4243, "40.00"),
+            )
+        conn.commit()
+        # Three updates fired back-to-back, far faster than Silver's 10s trigger --
+        # intentionally no sleep between them, to maximize the odds they land in
+        # Bronze together and reach Silver in the same microbatch.
+        for status in ("paid", "shipped", "refunded"):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE ops.orders SET order_status = %s, updated_at = now() WHERE order_id = %s",
+                    (status, order_id),
+                )
+            conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        silver = _wait_for_silver_to_reflect({order_id}, after_lsn=baseline_lsn, timeout=90)
+        assert order_id in silver, "the update chain never reached Silver"
+        row = silver[order_id]
+        assert row["order_status"] == "refunded", (
+            f"Silver converged on {row['order_status']!r}, not the last real update "
+            "('refunded') -- multiple same-key changes in one window were not "
+            "collapsed to the highest-LSN row"
+        )
+        assert bool(row["is_deleted"]) is False
+
+        # Bronze is append-only history and this order_id gets reused across repeated
+        # runs of this same test against a long-lived stack (plus the cleanup delete
+        # below adds its own 'd'/tombstone each time) -- so a plain "every row ever
+        # recorded for this entity_key" count would accumulate across runs and not
+        # actually test *this* run's own batch. Scoping to source_lsn > baseline_lsn
+        # (captured before this run's own insert, same freshness-floor idiom
+        # `_wait_for_silver_to_reflect` already uses) isolates this run's own 4 real
+        # events, confirming all of them actually made it to Bronze as distinct
+        # offsets -- not that some of the updates never reached Kafka at all.
+        bronze_con = duckdb.connect()
+        bronze_con.execute("INSTALL delta")
+        bronze_con.execute("LOAD delta")
+        bronze_rows = bronze_con.execute(
+            f"SELECT op, source_lsn FROM delta_scan('{BRONZE_PATH.as_posix()}') "
+            "WHERE entity_key = ? AND source_lsn > ? ORDER BY source_lsn",
+            [str(order_id), baseline_lsn],
+        ).fetchall()
+        assert len(bronze_rows) == 4, f"expected 1 insert + 3 updates in Bronze, found {len(bronze_rows)}: {bronze_rows}"
+        assert [r[0] for r in bronze_rows] == ["c", "u", "u", "u"]
+        assert row["source_lsn"] is not None and int(row["source_lsn"]) == bronze_rows[-1][1], (
+            "Silver's committed source_lsn doesn't match the last update's -- dedup "
+            "picked the wrong row out of the batch"
+        )
+
+        # _silver_rows() itself already asserts no duplicate order_id rows exist
+        # anywhere in the table; this just confirms this specific key is still
+        # represented at all (not collapsed away entirely by the dedup window).
+        assert order_id in _silver_rows()
+    finally:
+        _cleanup_orders([order_id])
+
+
 def test_cdc_malformed_envelope_quarantined_healthy_events_continue():
     """Spec Phase 5 table: "Invalid schema -> quarantine, healthy events continue per
     policy". `cdc_bronze_quarantine_rows` has stayed at 0 for this entire project
@@ -376,6 +462,88 @@ def test_cdc_malformed_envelope_quarantined_healthy_events_continue():
             [str(bad_order_id)],
         ).fetchone()[0]
         assert leaked == 0, "malformed envelope leaked into Bronze proper instead of being quarantined"
+    finally:
+        _cleanup_orders([healthy_order_id])
+
+
+def test_cdc_keyless_tombstone_quarantined_not_silently_dropped():
+    """Guards against a real correctness-audit finding: a NULL-value Kafka message
+    with no key (neither a valid Debezium tombstone -- which always carries the
+    deleted row's key via tombstones.on.delete=true -- nor a parseable envelope)
+    used to fall through every check silently: Bronze's old is_malformed only
+    looked at non-null values, and is_tombstone requires a real key, so op and
+    entity_key both resolved to NULL for such a row. It then vanished at Silver's
+    `op != 't'` filter (NULL != 't' evaluates to NULL, not true, so Spark's filter
+    drops it) without ever being counted or quarantined anywhere in the stack. This
+    produces exactly that message directly on cdc.ops.orders and confirms it now
+    lands in bronze_cdc_quarantine with reason='tombstone_missing_key' instead of
+    disappearing, and that it doesn't stall the stream for a real event sent right
+    after.
+    """
+    _require_running("kafka", "postgres", "debezium-connect", "spark-cdc", "spark-cdc-silver")
+
+    from confluent_kafka import Producer
+
+    healthy_order_id = 900403
+    baseline_lsn = _max_committed_lsn()
+
+    producer = Producer({"bootstrap.servers": os.environ.get("KAFKA_BOOTSTRAP_EXTERNAL", "localhost:29092")})
+    delivered = []
+    # key=None, value=None: a real Kafka NULL/NULL message, not a crafted string --
+    # this is what a keyless tombstone (or a bare NULL "poison" message) looks like
+    # on the wire. The topic has no column surviving into bronze_cdc_quarantine that
+    # could disambiguate one keyless probe from another (there's no key to filter
+    # on), so this captures the delivered message's own (partition, offset) from the
+    # producer callback to find this exact message, not just "some" keyless row.
+    producer.produce(
+        "cdc.ops.orders",
+        key=None,
+        value=None,
+        callback=lambda err, msg: delivered.append((err, msg)),
+    )
+    producer.flush(10)
+    assert delivered and delivered[0][0] is None, f"failed to produce the keyless-tombstone probe message: {delivered}"
+    probe_partition = delivered[0][1].partition()
+    probe_offset = delivered[0][1].offset()
+
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO ops.orders (order_id, customer_id, order_status, currency, total_amount) "
+                "VALUES (%s, %s, 'created', 'USD', %s)",
+                (healthy_order_id, 4242, "29.99"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        quarantine_con = duckdb.connect()
+        quarantine_con.execute("INSTALL delta")
+        quarantine_con.execute("LOAD delta")
+        deadline = time.monotonic() + 60
+        quarantine_rows = []
+        while time.monotonic() < deadline:
+            quarantine_rows = quarantine_con.execute(
+                f"SELECT reason, json_key_str, json_value_str FROM delta_scan('{BRONZE_QUARANTINE_PATH.as_posix()}') "
+                "WHERE kafka_partition = ? AND kafka_offset = ?",
+                [probe_partition, probe_offset],
+            ).fetchall()
+            if quarantine_rows:
+                break
+            time.sleep(5)
+        assert quarantine_rows, (
+            "the keyless NULL/NULL message never reached bronze_cdc_quarantine -- it "
+            "is being silently dropped again instead of being flagged"
+        )
+        assert quarantine_rows[0][0] == "tombstone_missing_key"
+        assert quarantine_rows[0][1] is None and quarantine_rows[0][2] is None
+
+        # The keyless message must not have blocked the healthy stream behind it.
+        silver = _wait_for_silver_to_reflect({healthy_order_id}, after_lsn=baseline_lsn, timeout=60)
+        assert healthy_order_id in silver, "a keyless tombstone appears to have stalled Bronze/Silver for real events"
+        assert silver[healthy_order_id]["order_status"] == "created"
     finally:
         _cleanup_orders([healthy_order_id])
 
@@ -671,6 +839,71 @@ def test_mart_partition_progress_corruption_self_heals_without_double_counting()
         # still producing real new events for existing buckets between the two
         # dbt builds -- >= already proves the thing that actually matters here: a
         # wiped progress table does not cause existing counts to be lost or halved.
+
+
+def test_mart_publish_recovers_after_live_table_left_empty_mid_publish():
+    """Closes the most severe gap docs/decisions.md's "Marts have no cross-statement
+    transactional atomicity" section documents: the project-level post-hook's
+    publish step is a plain DELETE followed by a separate INSERT, each committing
+    independently (disable_transactions: true). A crash between them leaves the
+    live, Postgres-served marts.mart_order_status table completely empty until the
+    next successful run -- not stale, empty. A genuinely atomic Postgres-side swap
+    was tried (DELETE+INSERT as data-modifying CTEs inside one top-level SELECT, via
+    postgres_query()) and verified to work in isolation, but dbt-duckdb wraps every
+    hook statement that looks like a SELECT in its own result-preview COPY, which
+    pushes that CTE below Postgres's required top level -- not fixable without a
+    larger change to how the project-level post-hook publishes data, which is out of
+    this audit's scope (see dbt/dbt_project.yml's post-hook comment).
+
+    This doesn't claim atomicity. It demonstrates the next best thing: reliable
+    recovery. No process-kill harness is needed to test this -- the end state after
+    a crash between DELETE and INSERT is identical to the live table being emptied
+    directly, so this reproduces exactly that (the same technique already used by
+    test_mart_partition_progress_corruption_self_heals_without_double_counting above
+    for a different post-hook statement pair) and confirms a normal rerun fully,
+    correctly republishes every row -- the table does not stay empty, does not come
+    back partial, and does not end up with duplicated rows.
+    """
+    _require_running("postgres")
+
+    before = _mart_order_status_rows()
+    assert before, "test has nothing to verify recovery against -- mart_order_status is empty before the simulated crash"
+
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM marts.mart_order_status")
+        conn.commit()
+    finally:
+        conn.close()
+
+    mid_crash_rows = _mart_order_status_rows()
+    assert mid_crash_rows == {}, "simulated crash point didn't actually leave the live table empty"
+
+    _dbt_build_mart_order_status()
+
+    after = _mart_order_status_rows()
+    assert after, "live table is still empty after a normal rerun -- recovery did not happen"
+    for bucket, before_count in before.items():
+        after_count = after.get(bucket)
+        assert after_count is not None, f"bucket {bucket} never came back after the simulated crash"
+        assert after_count >= before_count, (
+            f"bucket {bucket}: count went DOWN after recovery ({before_count} -> {after_count})"
+        )
+
+    # No duplicate (event_date, order_status) rows -- the table's own PRIMARY KEY
+    # already structurally prevents this (see sql/init/02_marts_schema.sql), but a
+    # publish race could in principle have inserted the same bucket twice before a
+    # constraint violation surfaced; confirming row count matches distinct-key count
+    # catches that even if the constraint were ever relaxed.
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*), count(DISTINCT (event_date, order_status)) FROM marts.mart_order_status")
+            total_rows, distinct_keys = cur.fetchone()
+    finally:
+        conn.close()
+    assert total_rows == distinct_keys, "recovery left duplicate (event_date, order_status) rows in the live table"
 
 
 def test_incremental_and_full_refresh_agree_on_the_same_bronze_contents():

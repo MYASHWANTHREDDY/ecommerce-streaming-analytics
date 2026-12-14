@@ -146,6 +146,85 @@ resolution step at all.
 the business actually operates; a future requirement for "business-local day boundaries"
 would need an explicit, documented timezone conversion, not implicit session state.
 
+## `mart_order_status`'s watermark is a captured boundary, not a live re-query — found and fixed in a second correctness audit
+
+**The bug:** the model's own `SELECT` (which computes this run's output) and its
+post-hook's progress-advance (which records how far this run got, so the *next* run
+knows where to resume) each independently ran `MAX(kafka_offset)` against live,
+continuously-appended Bronze — but at two different wall-clock moments, separated by
+however long the model's own computation takes. If a new Bronze row committed in that
+gap, the post-hook's later re-query would see it and record progress *past* it, even
+though the model's earlier `SELECT` never actually processed it — permanently losing
+that event, since the next run would start from a watermark already beyond it. Not
+hypothetical: this is exactly the kind of race a correctness audit exists to find
+before it loses real data in production, not after.
+
+**The fix:** a pre_hook now runs `create or replace table
+main.mart_order_status__run_boundary as select kafka_partition, max(kafka_offset) ...
+from {{ source('cdc','bronze_cdc') }} group by kafka_partition` exactly once per
+`dbt build` invocation, before the model body runs. Both the model's own `SELECT`
+(via an `inner join` restricting its entire input, not just the incremental delta, to
+that boundary) and the post-hook's progress-advance (reading from that same captured
+table) use this one snapshot — neither ever re-queries live Bronze again within the
+same run. This works because of something confirmed empirically, not assumed: a
+model's `pre_hook`, model body, and `post_hook` all share one DuckDB session within a
+single dbt invocation, so a table created in a pre_hook is visible to the post_hook
+later in the same run.
+
+**Alternatives tried and ruled out, not just considered:**
+- `run_query()` (via the `statement()` macro) returns `None` instead of executing when
+  called from a model's own `pre_hook` list in this dbt-duckdb version — confirmed by
+  the `'None' has no attribute 'table'` error on both `dbt compile` and `dbt build`.
+  Ruled out for any pre_hook conditional logic as a result.
+- A Postgres session-scoped advisory lock (`pg_try_advisory_lock`) does not persist
+  across separate dbt hook statements — confirmed by querying `pg_locks` from the
+  post_hook and finding the lock already released. DuckDB's postgres ATTACH does not
+  hold one persistent Postgres backend session across statements the way a plain
+  `psycopg2` connection would.
+- `postgres_query()` (DuckDB's raw-SQL passthrough to Postgres) cannot run any DML,
+  under any nesting — confirmed three separate ways: a bare `INSERT ... RETURNING`
+  fails on DuckDB's own wrapping, the same `INSERT` wrapped in its own CTE fails
+  because Postgres requires a data-modifying `WITH` at the literal top level, and
+  (found later, during the Item 3 investigation into mart publication below) even a
+  pure `SELECT` wrapping two data-modifying CTEs fails once actually invoked from a
+  dbt hook, because dbt-duckdb wraps hook statements that look like a `SELECT` in
+  their own `COPY (...) TO STDOUT`, pushing the `WITH` below top level again.
+- DuckDB's native ATTACH-postgres write path doesn't translate `ON CONFLICT ... DO
+  UPDATE ... EXCLUDED` (`Binder Error: missing FROM-clause entry for table
+  "EXCLUDED"`), ruling out an upsert-based lock claim through the same mechanism the
+  rest of this project already uses for writes.
+
+**What was used instead:** three plain, separate statements through DuckDB's native
+ATTACH (`dbt/macros/mart_run_lock.sql`) — insert-a-fresh-lock-row-if-missing,
+claim-an-existing-row-if-stale, and a `select error(...) from ... where run_id !=
+this_invocation_id` check that raises (via DuckDB's `error()` scalar function, which
+raises when evaluated for any row and is silent if zero rows reach it — a pure-SQL
+way to conditionally fail a statement with no Jinja branching needed) if this
+invocation didn't actually win the claim. A lock older than 10 minutes is treated as
+abandoned by a crashed run and reclaimed automatically.
+
+**Also added:** a guard (`dbt/macros/mart_partition_boundary.sql`) that fails loudly,
+pointing at `docs/runbook.md`'s recreation procedure, if the freshly captured boundary
+for any partition is *lower* than what's already recorded as processed — the signature
+of the source topic or Bronze's own Delta table having been reset/recreated
+underneath this model's tracked progress, which would otherwise silently reprocess
+nothing and leave the mart permanently stuck rather than failing where the operator
+can see it.
+
+**Verified live**, not just by the new deterministic unit test
+(`tests/test_mart_watermark_boundary_race.py`): a normal incremental build, a
+no-op rerun, a simulated concurrent-lock collision (rejected cleanly), a simulated
+stale-lock reclaim (succeeded cleanly), a simulated backward-offset-reset (rejected
+cleanly), and `--full-refresh` producing the same totals as the incremental path.
+
+**Limitation carried forward, not closed by this fix:** a crash mid-build at a
+*different* point than the race this fixes — specifically, after the model's own
+`SELECT` commits but before the post-hook runs at all — was not forced by an actual
+process kill. In that scenario the sink simply doesn't advance, so the next run
+naturally reprocesses the same boundary; this is idempotent by construction (the same
+reasoning this project already relies on for Spark's own checkpoint-replay
+correctness), not demonstrated by killing the process mid-build.
+
 ## Marts have no cross-statement transactional atomicity — confirmed by testing, not assumed
 
 **Context:** every `dbt build` run has always printed a recurring, non-fatal
@@ -204,18 +283,43 @@ DuckDB table, before any of the six statements above run.
   even run before the live Postgres write. Tests here are observability/alerting
   only, never a write gate.
 
-**Alternatives considered:** wrapping the Postgres-side statements in an explicit
-`BEGIN; ...; COMMIT;` block, or a staging-table-plus-atomic-rename swap. Not
-implemented: both add real complexity (multi-statement pass-through through
-DuckDB's postgres attachment, or a second table and an extra DDL step) for a gap
-whose window is a single local statement's execution time, which already fully
-self-heals except for the "table briefly empty" case — fixing that properly would
-need re-architecting how the project-level post-hook pushes data to Postgres, which
-is a larger change than this audit's scope.
+**Alternatives considered, and actually attempted, not just discussed:** a second
+correctness-audit round tried implementing a genuinely atomic Postgres-side swap
+(refresh a staging table, then DELETE+INSERT as data-modifying CTEs inside one
+top-level `SELECT`, executed via `postgres_query()` — DuckDB's raw SQL passthrough to
+the real Postgres backend). This was verified to work *in isolation*: run directly
+against a Python DuckDB connection, a forced constraint violation on the INSERT half
+rolled the DELETE half back too — real, confirmed, single-statement Postgres
+atomicity, with the live table never observably empty. It fails once routed through
+an actual dbt hook, though: dbt-duckdb wraps every hook statement that looks like a
+`SELECT` in its own `COPY (<hook text>) TO STDOUT (FORMAT binary)` for result-preview
+purposes, and that wrapping pushes the swap's `WITH` clause below the top level of
+what Postgres ultimately receives — which Postgres categorically disallows for a
+`WITH` clause containing a data-modifying statement, regardless of how the statement
+is written or nested. Confirmed by actually wiring it into `dbt_project.yml`'s
+post-hook and running a real `dbt build`, not assumed from the isolated test alone.
+Fixing this would mean not routing the swap through a dbt hook string at all (e.g. a
+custom materialization or a Python model), which is a larger architectural change
+than this audit's scope, not a small tweak — so the plain DELETE+INSERT stays, with
+its known gap, rather than reaching for a bigger redesign to close it.
 
-**Limitation:** the crash-between-DELETE-and-INSERT scenario (statements 1–2) was
-analyzed from the compiled SQL and the macro source, not reproduced by actually
-killing the process mid-statement — doing so reliably would need a disposable harness
-beyond this audit's scope. Treat it as a confirmed structural gap, not something
-executed live. If a future need for actual read availability during mart refreshes
-arises, that's the first thing to fix, via the staging-table-swap approach above.
+**Do not read any of the above as "therefore this is safe" or "therefore it's fine
+to call it atomic" — it explicitly is not, and nothing here claims cross-system
+atomicity.** What *is* now actually demonstrated, live, not just reasoned about: the
+most severe gap (a crash between DELETE and INSERT leaving the live, Postgres-served
+table completely empty) does not strand the table empty forever.
+`tests/test_cdc_chaos.py::test_mart_publish_recovers_after_live_table_left_empty_mid_publish`
+reproduces that exact end state directly (no process-kill harness needed — a crash
+between the two statements and a direct `DELETE FROM marts.mart_order_status` leave
+the identical post-condition) and confirms a normal rerun fully republishes every
+row, with no bucket lost and no duplicate `(event_date, order_status)` key — reliable
+recovery, demonstrated, not atomicity, claimed.
+
+**Limitation:** the live table is still observably empty *during* the window between
+a real crash and the next successful run — there is no way to avoid that without the
+larger change described above. What's closed is the *permanent* version of that gap
+(the table never recovering); what remains open, honestly, is the *transient* one
+(a query landing in that specific window still sees zero rows). A future need for
+actual read availability throughout mart refreshes would need the bigger change: not
+routing the swap through a plain hook SQL string, but a custom materialization or
+Python model able to run it as a true nested statement against Postgres.

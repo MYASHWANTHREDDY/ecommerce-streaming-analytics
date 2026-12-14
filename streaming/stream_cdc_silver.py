@@ -114,8 +114,26 @@ def _ensure_silver_table_has_typed_columns(spark):
     so an in-place type change would require a full destructive table rewrite --
     forbidden without explicit approval. ADD COLUMNS is metadata-only and safe
     against live data, same as the kafka_partition/kafka_offset migration above.
-    Existing rows read back NULL for the three new columns until the next real
-    change touches them (whenMatchedUpdateAll naturally backfills on update).
+    Existing rows would otherwise read back NULL for the three new columns until
+    the next real change touches them (whenMatchedUpdateAll naturally backfills on
+    update) -- for a row that happens to reach its terminal state and never
+    changes again, that gap would be permanent, not just transient, and this
+    table's monetary precision would be silently incomplete for exactly the
+    historical rows most likely to be queried. So this migration backfills every
+    pre-existing row's typed columns from its own already-stored, already-
+    validated string values in the same run that adds the columns -- a single
+    Delta UPDATE, not a full table rewrite (Delta's UPDATE only rewrites the data
+    files whose rows actually change, not the whole table), so it stays
+    compatible with the "no destructive full-table rewrite without explicit
+    approval" constraint ADD COLUMNS alone was chosen to satisfy. Every row this
+    backfill touches already passed this same try_cast/try_to_timestamp
+    validation once, when it was first merged into this table (Silver's MERGE
+    only ever receives rows that passed stream_cdc_silver.py's own validation) --
+    so this never quarantines or drops anything, it can only ever reproduce the
+    same typed value validation would have produced had these columns existed
+    from the start. A delete row's total_amount/created_at/updated_at are
+    already NULL (deletes carry no `after` payload -- see this module's
+    docstring), so backfilling those is a correct no-op, not a gap.
     total_amount_decimal is DECIMAL(12,2), matching ops.orders' real
     numeric(12,2) column exactly -- preserves exact monetary precision, no float
     rounding. created_at_ts/updated_at_ts are Spark TimestampType, which always
@@ -134,6 +152,51 @@ def _ensure_silver_table_has_typed_columns(spark):
     spark.sql(
         f"ALTER TABLE delta.`{SILVER_ORDERS_CURRENT_PATH}` "
         "ADD COLUMNS (total_amount_decimal DECIMAL(12,2), created_at_ts TIMESTAMP, updated_at_ts TIMESTAMP)"
+    )
+    spark.sql(
+        f"UPDATE delta.`{SILVER_ORDERS_CURRENT_PATH}` SET "
+        "total_amount_decimal = try_cast(total_amount AS DECIMAL(12,2)), "
+        "created_at_ts = try_to_timestamp(created_at), "
+        "updated_at_ts = try_to_timestamp(updated_at) "
+        "WHERE total_amount_decimal IS NULL OR created_at_ts IS NULL OR updated_at_ts IS NULL"
+    )
+
+
+def _write_quarantine_idempotent(spark, invalid_df):
+    """Idempotent quarantine write, keyed on (kafka_topic, kafka_partition,
+    kafka_offset) -- the natural, Kafka-guaranteed-unique identity for any
+    CDC-sourced record, already used throughout this pipeline as an ordering/
+    identity key.
+
+    A plain `.mode("append")` write here would duplicate quarantine rows on a
+    partial-failure retry: Spark's foreachBatch gives no atomicity across the
+    multiple sink writes inside one call to _merge_batch -- if this quarantine
+    write succeeds but the Silver MERGE further down fails (executor loss, a
+    crash, anything), the whole microbatch is retried from the checkpoint with
+    the *same* batch_id and the *same* input rows, and a blind append would
+    write the same quarantine records a second time. MERGE with
+    whenNotMatchedInsertAll() only (deliberately no update branch -- a
+    quarantine record for a given offset is an immutable historical fact once
+    written, same as Bronze itself) makes a replayed write a no-op for rows
+    already present: the retry's MERGE source rows all match an existing target
+    row on (kafka_topic, kafka_partition, kafka_offset) and nothing is inserted
+    again.
+    """
+    from delta.tables import DeltaTable
+
+    if not DeltaTable.isDeltaTable(spark, SILVER_CDC_QUARANTINE_PATH):
+        invalid_df.limit(0).write.format("delta").mode("errorifexists").save(SILVER_CDC_QUARANTINE_PATH)
+
+    target = DeltaTable.forPath(spark, SILVER_CDC_QUARANTINE_PATH)
+    (
+        target.alias("t")
+        .merge(
+            invalid_df.alias("s"),
+            "t.kafka_topic = s.kafka_topic AND t.kafka_partition = s.kafka_partition "
+            "AND t.kafka_offset = s.kafka_offset",
+        )
+        .whenNotMatchedInsertAll()
+        .execute()
     )
 
 
@@ -222,7 +285,8 @@ def _merge_batch(batch_df, batch_id, spark):
 
     invalid = checked.filter(col("quarantine_reason").isNotNull())
     if not invalid.isEmpty():
-        (
+        _write_quarantine_idempotent(
+            spark,
             invalid.select(
                 "kafka_topic",
                 "kafka_partition",
@@ -235,10 +299,7 @@ def _merge_batch(batch_df, batch_id, spark):
                 "quarantine_reason",
                 "ingestion_ts",
                 "event_date",
-            )
-            .write.format("delta")
-            .mode("append")
-            .save(SILVER_CDC_QUARANTINE_PATH)
+            ),
         )
 
     parsed = checked.filter(col("quarantine_reason").isNull())
@@ -272,8 +333,11 @@ def _merge_batch(batch_df, batch_id, spark):
     # independently verified to always get distinct, correctly-ordered LSNs even
     # within one Postgres transaction, but relying on that as a permanent guarantee
     # is fragile -- it depends on Debezium's logical-decoding plugin choice, which
-    # could change. kafka_offset is a true, gapless, strictly-increasing sequence
-    # *within a partition*, and a given order_id is always hashed to the same
+    # could change. kafka_offset is strictly monotonically increasing and never
+    # reused *within a partition* (not necessarily gapless -- transaction control
+    # records or compaction could skip values in general Kafka usage, though this
+    # project's topic uses neither; the ordering argument below only needs
+    # monotonicity), and a given order_id is always hashed to the same
     # partition (Kafka's own deterministic key partitioning) -- so for any one key,
     # higher kafka_offset reliably means "produced later" regardless of LSN
     # semantics. (Greater-than-or-equal on source_lsn alone was deliberately not

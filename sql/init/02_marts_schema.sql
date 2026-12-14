@@ -92,12 +92,30 @@ CREATE TABLE IF NOT EXISTS marts.pipeline_progress (
 -- global "max LSN seen" watermark would then silently and permanently skip that
 -- lower-LSN event on the next incremental run. Tracking progress per
 -- (job_name, kafka_partition) instead is lossless, because within one partition
--- Kafka offsets are a true, gapless, strictly-increasing sequence -- see
--- docs/decisions.md.
+-- Kafka offsets are strictly monotonically increasing and never reused -- not
+-- necessarily gapless (transaction control records or log compaction can make a
+-- partition's visible offsets non-contiguous in general Kafka usage; this project's
+-- Connect worker doesn't use transactional produces and this topic isn't
+-- compacted, but the correctness argument here only needs monotonicity, not
+-- gaplessness, so it would hold either way) -- see docs/decisions.md.
 CREATE TABLE IF NOT EXISTS marts.mart_order_status_partition_progress (
     job_name             TEXT NOT NULL,
     kafka_partition      INTEGER NOT NULL,
     last_processed_offset BIGINT NOT NULL,
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (job_name, kafka_partition)
+);
+
+-- Processing lock preventing two concurrent `dbt build` runs targeting
+-- mart_order_status from corrupting each other's progress -- see
+-- dbt/macros/mart_run_lock.sql and docs/decisions.md's "watermark is a captured
+-- boundary" entry for why this exists and what else was tried first. A lock older
+-- than 10 minutes is treated as abandoned by a crashed run and reclaimed
+-- automatically by the next build; see docs/runbook.md for manually clearing a
+-- stuck lock sooner than that.
+CREATE TABLE IF NOT EXISTS marts.mart_order_status_run_lock (
+    job_name    TEXT NOT NULL,
+    run_id      TEXT NOT NULL,
+    claimed_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (job_name)
 );
